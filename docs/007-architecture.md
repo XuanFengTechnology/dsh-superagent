@@ -292,6 +292,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `src/extension.ts` | Public out-of-tree Source and offline initialization API |
 | `src/index.ts` | The main plugin entry: reads the machine settings, starts the Runtime, and gives it the restart that a save of a Source's account uses |
+| `src/codex.ts` | Headless Codex runtime entry sharing the existing domain and extension contracts |
+| `src/runtime/ports.ts`, `codex-rpc.ts`, `codex-sessions.ts` | Portable session contracts, bounded app-server stdio transport, durable thread/input/tool journals and conservative recovery |
+| `src/runtime/codex-host.ts`, `codex-executor.ts`, `dsh-session.ts` | Codex composition and assignment adapter, plus the DSH bridge for portable Source image tools |
+| `src/runtime/codex-artifacts.ts` | Verified native image import into the owning task workspace with immutable content checks |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveDeployment` and `resolveFeishuBot` read the repository and the accounts from the Source settings, each CLI run as Executor shells run it; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
 | `src/policy.ts` | The Policy: the settings schemas by block, the Policy version, the gate and Mandate revalidation |
@@ -408,6 +412,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `tests/standalone.spec.ts` | Native absolute paths and standalone source deployment without GitHub |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
+| `tests/codex-sessions.spec.ts`, `codex-host.spec.ts`, `codex-live.spec.ts` | Persistent Codex session reuse, lost-response reconciliation, tool deduplication, authorization checks, shared routing/report/outbox lifecycle and opt-in native protocol verification |
 | `tests/agent-participants.spec.ts` | Authenticated agent direct/group admission, real identity, acknowledgements, replies, follow-ups, attention, resume, stop, scope and notification-bot separation |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |

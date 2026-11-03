@@ -2,13 +2,17 @@
   "name": "dsh-superagent",
   "author": "DeepSeek Harness Team <team@dsh.dev>",
   "license": "MIT",
-  "version": "0.1.0-xf.5",
+  "version": "0.1.0-xf.6",
   "private": true,
-  "description": "A DSH (DeepSeek Harness) task engine with repository and standalone profiles: authorized requests become Tickets executed in isolated Sessions, with source-specific identity and business policy supplied by trusted extensions.",
+  "description": "A shared task engine with DSH and Codex runtimes: authorized requests become Tickets executed in persistent sessions, with source identity and business policy supplied by trusted extensions.",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "exports": {
+    "./codex": {
+      "types": "./lib/codex.d.ts",
+      "default": "./lib/codex.js"
+    },
     ".": {
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
@@ -28,6 +32,7 @@
     "cordis.patch.yml",
     "locale/*.json",
     "README.md",
+    "docs/012-codex-runtime.md",
     "prompts",
     "skills",
     "FORK.md",

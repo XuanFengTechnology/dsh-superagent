@@ -1,5 +1,9 @@
 # 玄凤科技 Superagent 基座
 
+## 0.1.0-xf.6: Codex runtime (local development build)
+
+Adds `dsh-superagent/codex`, using the existing Engine, persistent Store, Effects, Outbox, routing/report tools and Source contracts. A pinned Codex app-server runs one persistent main thread and one thread per ticket, with journaled inputs, tool receipts and conservative recovery. Portable Source tools coexist with the legacy DSH interface. DSH's entry and task rules remain in place. See [runtime operation and limits](docs/012-codex-runtime.md). This change does not publish artifacts or migrate production employees.
+
 ## 0.1.0-xf.5: source attachment tools and source-specific reply limits
 
 `SOURCE_TOOLS_API = 1` lets trusted, installed adapters register namespaced tools on current and future main/worker sessions, with normal worker lifecycle guards and disposal. Adapters remain responsible for current source authorization, content handling and delivery receipts; the generic core contains no provider endpoints or employee credentials. Standalone prompts no longer claim text-only delivery or a universal 100-word ceiling. Acknowledgement schemas accept up to 20,000 characters; the legacy Feishu policy is enforced only at its transport boundary. Other sources can deliver complete long replies. See `docs/010-source-session-tools.md`.

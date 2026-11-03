@@ -1,0 +1,40 @@
+/** Runtime-neutral session identity, tool images, and durable execution events. */
+import type { Tool } from '../app/tools/tool.ts'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+export type SourceAgent = Agent | RuntimeSession
+
+export interface RuntimeImage { data: Uint8Array; mediaType: string; name?: string }
+export interface RuntimeSession {
+  id: string
+  runtime: 'codex' | 'dsh'
+  /** Returns a model-visible image result; it must not claim to have inspected the image. */
+  image(input: RuntimeImage): Promise<{ imageUrl: string } | { native: unknown }>
+}
+export type RuntimeToolFactory = (session: RuntimeSession, ticketId?: string) => Tool[]
+export interface SessionSpec { id: string; cwd: string; role: 'orchestrator' | 'worker'; model?: string }
+export interface RuntimeArtifact { path: string; mediaType: string; bytes: number; sha256: string }
+export interface RuntimeEvent {
+  sessionId: string
+  requestId: string
+  turnId?: string
+  type: 'accepted' | 'completed' | 'interrupted' | 'failed' | 'unknown'
+  text?: string
+  error?: string
+  artifacts?: RuntimeArtifact[]
+  artifactErrors?: string[]
+}
+export interface RuntimeStore {
+  get<T>(key: string): T | undefined
+  set(key: string, value: unknown): void
+  keys(prefix: string): string[]
+  atomic?<T>(work: () => T): T
+  afterCommit?(work: () => void): void
+}
+export interface SessionRuntime {
+  ensure(spec: SessionSpec): Promise<void>
+  deliver(sessionId: string, requestId: string, text: string, authorize?: () => void): Promise<void>
+  holds(sessionId: string, requestId: string): boolean | Promise<boolean>
+  interrupt(sessionId: string, keepQueue?: boolean): Promise<void>
+  status(sessionId: string): 'idle' | 'running' | 'unknown'
+  stop(): Promise<void>
+}

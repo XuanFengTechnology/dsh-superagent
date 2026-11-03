@@ -61,7 +61,9 @@ export interface SettingsHost {
   /** Health board where each source's policy sync reports under `sync:<id>`. */
   readonly health: Pick<HealthBoard, 'claim'>
   /** DSH Cordis context used to validate and resolve role models. */
-  readonly context: Context
+  readonly context?: Context
+  /** Runtime-specific model validation; the DSH resolver remains the default. */
+  resolveModel?(model: NonNullable<SettingsValue['eval']['model']>): Promise<void>
   readonly lifetime: AbortSignal
   /** Session manager through which the main Session is notified of saved settings. */
   readonly sessions: Pick<Sessions, 'notify' | 'delivery'>
@@ -160,7 +162,11 @@ export class Settings {
     const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
     const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
     if (model && JSON.stringify(model) !== JSON.stringify(previous)) {
-      try { await resolveRoleModel(this.host.context, model) }
+      try {
+        if (this.host.resolveModel) await this.host.resolveModel(model)
+        else if (this.host.context) await resolveRoleModel(this.host.context, model)
+        else throw new Error('Model resolver is not configured')
+      }
       catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
     }
     rules.guard?.(current, candidate, origin)

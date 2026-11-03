@@ -1,0 +1,66 @@
+# Codex runtime operation
+
+Local implementation: `0.1.0-xf.6`, 2026-11-03. This is a standalone Source host, not a replacement for the DSH web panel or repository/Feishu integrations.
+
+## Entry and ownership
+
+Import `CodexHost` from `dsh-superagent/codex` (or built `lib/codex.js`). Install this checkout's dependencies with the pinned pnpm lock, then run `pnpm typecheck` and `pnpm build`. Shared modules still use some DSH npm libraries; no DSH process is started. The platform employee launcher lives in its private Source adapter repository.
+
+```ts
+const host = new CodexHost({
+  stateDir: '/absolute/private/employee-state',
+  workspace: '/absolute/private/employee-workspace',
+  model: 'gpt-6-astra',
+  process: { executable: '/absolute/pinned/codex' },
+  sandbox: 'workspace-write',
+  imageInput: false,
+})
+// Register the authorized Source, trusted prompt sections and portable tools here.
+// Populate verified Source identity/settings before starting.
+await host.start()
+// The enclosing launcher must dispose its Source and stop host on host.failure.
+```
+
+Use independent absolute state/workspace paths per employee. Workers use `<stateDir>/work/<ticket-workspace>` by default, or the configured absolute `executor.directory`. The state directory has a process lock and `runtime:kind=codex`; an existing DSH database is rejected rather than silently reinterpreted. Role model, workspace and native tool-schema changes require an explicit migration of affected persistent sessions. Existing DSH setup remains separate.
+
+The tested protocol is **codex-cli 0.166.0-alpha.5.1**, stdio app-server with `experimentalApi=true`. Dynamic tools and per-turn `collaborationMode.settings.developer_instructions` are version-sensitive. Pin the executable and validate its protocol before upgrading. `thread/start`, `thread/resume`, `thread/turns/list`, `turn/start`, `turn/interrupt`, native turn/item events and `item/tool/call` implement the adapter. Follow-ups queue durably instead of relying on steer semantics.
+
+## Business behavior
+
+- Engine, Store, Effects, Outbox, MasterAssessor, routing/acknowledgement/report/reply tools, source authorization and prompt composition are shared with DSH. The adapters translate runtime facts, not the business state machine.
+- One persistent main thread and one persistent worker thread per ticket. A busy worker does not occupy main-thread execution or Source receipt. A received input is durable before its receipt cursor advances. Acknowledgement and results use the existing outbox; a native completed turn alone never completes a ticket.
+- Every input receives current trusted instructions and Source identity. Context notices are saved without waking the main thread, then added to its next turn; `context_delivery` stays `pending` until native acceptance confirms that update.
+- Stable request IDs, content fingerprints and tool receipts prevent automatic re-execution of duplicate inputs/tool calls. A lost response is reconciled against native history. Missing evidence or an in-flight tool receipt remains unknown and requires inspection. There is no unconditional retry of image generation, writes or sends.
+- Connection loss changes health to error and notifies the enclosing launcher, which must stop the Source and let its supervisor restart. Startup resumes native histories before normal work. A process restart cannot resume a tool halfway through its execution; it can resume the task using history, reports, artifacts and delivery receipts.
+- Usage events retain input/output/cache counts. Persistent thread history supports continuity; it does not guarantee a cache hit on every request.
+
+Main threads use read-only sandboxing and disable native shell, image generation, apps and web search. Native nested agents are disabled; task concurrency is owned by the shared worker scheduler. Worker native tools use the configured Codex sandbox, account and installed capabilities. These settings are not OS isolation or a generic policy wrapper around arbitrary third-party MCP servers. Provision only the intended capabilities in the employee's existing Codex environment.
+
+`SOURCE_RUNTIME_TOOLS_API=1` provides `RuntimeSession.image()` for portable image inputs. The DSH bridge resolves its current model/attachment capability; Codex uses dynamic-tool image content only when `imageInput` was explicitly enabled after verification. Images, video previews, file identity/version, authorization and sends remain owned by the Source adapter. Native image generation and model image-input support must be checked independently on each destination host.
+
+Completed native image bytes (PNG/JPEG/WebP, at most 20 MiB) are imported into the owning worker's `artifacts` directory with immutable names and content hashes. `runtime_native_artifacts` exposes verified paths to reporting and Source attachment tools, even when a model's shell-copy command is unavailable. An image-producing turn without a completed report receives a durable continuation referencing those existing files; it does not rerun generation. This is artifact custody, not a relaxation of the native shell sandbox. Other native tools still require a correctly provisioned host environment.
+
+## Shutdown and recovery
+
+Stop receipt, revoke the online lease and abort Source work before `host.stop()`. Shutdown interrupts active turns, preserves queued inputs and journals, bounds transport shutdown and closes the state lock. Stale assignment inputs are cancelled on revalidation. Unknown inputs block their thread until inspected; they are not treated as a successful result or reset to queued.
+
+Before replacing an existing consumer: inspect in-flight tasks and uncertain outputs, retain a private backup, stop the old consumer, preserve its verified identity and business cursor, initialize a separate Codex state directory, run model/tool probes, and only then enable the new consumer. Device ACK is not a substitute for the business cursor. Never run two consumers for the same employee, reset progress, or copy authentication contents into configuration/Git.
+
+## Verification
+
+`node scripts/platform-tests.mjs` runs the existing platform-aware suite; Windows excludes the repository's three POSIX fixture suites. `tests/codex-host.spec.ts` exercises the real shared SQLite/Engine/tool/outbox flow; session tests cover deduplication, response loss, native failure, notices, revocation and restoration.
+
+On Windows DESKTOP-4FJ68BE with the pinned CLI and `gpt-6-astra`, live verification confirmed dynamic tool execution, a main reply while the worker tool was blocked, same-thread recall after restarting app-server, usage/cache evidence, and a native generated image imported/validated in the task workspace (1,377,442 bytes). This does not certify another host or image-input capability. Native shell testing exposed an existing Windows sandbox provisioning access error; the runtime's image importer succeeds without changing that sandbox, but general shell execution still requires fixing the destination host's environment. No platform/customer message was sent by these tests.
+
+Live tests are explicit opt-in and use the existing local Codex login/model allowance:
+
+```powershell
+$env:SUPERAGENT_LIVE_CODEX = 'C:\absolute\pinned\codex.exe'
+$env:SUPERAGENT_LIVE_MODEL = 'gpt-6-astra'
+pnpm exec vitest run tests/codex-live.spec.ts
+# Optional native image generation test:
+$env:SUPERAGENT_LIVE_IMAGE = '1'
+pnpm exec vitest run tests/codex-live.spec.ts -t 'native image generation artifact'
+```
+
+Supply the host's working proxy environment when required; do not hard-code an operator's proxy into shared code. Desktop connectivity does not establish connectivity for a newly spawned CLI. `SUPERAGENT_LIVE_EVIDENCE` optionally writes safe verification metrics to an operator-chosen path. The test uses a temporary workspace and no platform/customer messages. No production employee has been migrated by this implementation.

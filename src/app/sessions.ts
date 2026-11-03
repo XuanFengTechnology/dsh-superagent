@@ -214,7 +214,8 @@ export class Sessions {
         output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
           const text = { type: 'text' as const, text: JSON.stringify(value) }
           const image = value && typeof value === 'object' && 'image' in value ? (value as { image: never }).image : undefined
-          return image ? [text, { type: 'image' as const, attachment: image }] : [text]
+          const native = image && typeof image === 'object' && 'native' in image ? (image as { native: never }).native : image
+          return native ? [text, { type: 'image' as const, attachment: native }] : [text]
         } },
         execute: (args, execution) => execute(schema.parse(args), execution.signal) }))
     }

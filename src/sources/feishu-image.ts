@@ -1,7 +1,7 @@
 /** Downloads Feishu message images and commits them as model-visible attachments during assessment. */
 import { mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises'
 import { dirname, extname, join } from 'node:path'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SourceAgent as Agent } from '../runtime/ports.ts'
 import type { ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
@@ -20,6 +20,7 @@ export interface AdmissionImage {
 }
 
 export async function readAdmissionImage(agent: Agent, commands: Commands, ref: FeishuRef, text: string, imageKey: string, stateDir: string, signal: AbortSignal): Promise<AdmissionImage> {
+  if ('runtime' in agent) throw new Error('This Feishu attachment adapter requires a DSH session; use a runtime-neutral Source attachment tool')
   if (!admissionImageKeys(text).includes(imageKey)) throw new Error('Choose an image key from this source message')
   const messageId = z.string().regex(/^om_[a-zA-Z0-9_-]+$/).parse(ref.messageId)
   const attachments = agent.ctx.get('attachments')

@@ -42,6 +42,8 @@ import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
 import { SourcePromptSections } from './source-prompt-sections.ts'
+import { dshRuntimeSession } from '../runtime/dsh-session.ts'
+import type { RuntimeSourceTools } from '../sources/host.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
@@ -78,6 +80,9 @@ export class Runtime extends Service implements SourceHost {
   private readonly promptSections = new SourcePromptSections()
   registerPromptSection(name: string, render: () => string): () => void { return this.promptSections.register(name, render) }
   registerSessionTools(...args: Parameters<Sessions['registerSessionTools']>): () => void { return this.sessions.registerSessionTools(...args) }
+  registerRuntimeTools(namespace: string, factory: RuntimeSourceTools): () => void {
+    return this.sessions.registerSessionTools(namespace, (agent, ticket) => factory(dshRuntimeSession(agent), ticket))
+  }
   private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
   private readonly disposers: (() => void)[] = []

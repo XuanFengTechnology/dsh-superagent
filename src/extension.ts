@@ -12,6 +12,10 @@ export const SOURCE_PROMPT_API = 1
 export const SOURCE_PARTICIPANT_API = 1
 /** Trusted Source adapters can bind scoped attachment/communication tools to managed sessions. */
 export const SOURCE_TOOLS_API = 1
+/** Portable session image/tool capability; legacy Agent-bound factories remain available. */
+export const SOURCE_RUNTIME_TOOLS_API = 1
+export type { RuntimeSourceTools } from './sources/host.ts'
+export type { RuntimeSession } from './runtime/ports.ts'
 export type { SourceSessionTools } from './sources/host.ts'
 export type { Tool } from './app/tools/tool.ts'
 export * from './core/index.ts'

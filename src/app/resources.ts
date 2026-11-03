@@ -62,7 +62,11 @@ export interface ResourceHost {
   readonly prompts: Pick<Prompts, 'profile' | 'current' | 'version' | 'history' | 'skills' | 'defaultChanged'>
   readonly commands: Commands
   readonly masterId: string
-  readonly context: Context
+  readonly context?: Context
+  readonly runtimeResources?: {
+    transcript(sessionId: string): Promise<(TranscriptEntry | undefined)[]>
+    models(): Promise<{ default: unknown; failures: unknown; groups: { id: string; name: string; models: unknown[] }[] }>
+  }
   promptVersion(sessionId: string): PromptVersion
   /** Whether a Session may read `revision` (the revision it currently runs under or any revision it ran under previously). */
   mayRead(sessionId: string, revision: number): boolean
@@ -112,7 +116,15 @@ const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, ...trigger.participant ? { participant: trigger.participant } : {}, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
 async function transcript(host: ResourceHost, ticketId: string) {
-  return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
+  if (host.runtimeResources) return host.runtimeResources.transcript(workerSessionId(ticketId))
+  if (!host.context) throw new Error('Session history is unavailable')
+  return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events.map(transcriptEntry)
+}
+export interface TranscriptEntry { type: string; message: { role: string; content: { type: string; text?: string }[] } }
+async function models(host: ResourceHost) {
+  if (host.runtimeResources) return host.runtimeResources.models()
+  if (!host.context) throw new Error('Model catalog is unavailable')
+  return host.context.sessionController.modelCatalog()
 }
 
 const ROUTES: readonly Route[] = [
@@ -189,15 +201,15 @@ const ROUTES: readonly Route[] = [
     return text(read, body)
   }],
   ['models', async read => {
-    const host = main(read), catalog = await host.context.sessionController.modelCatalog(), settings = host.store.settings()
+    const host = main(read), catalog = await models(host), settings = host.store.settings()
     const roles = { orchestrator: settings.eval.model, worker: settings.executor.model }
     return { default: catalog.default, roles, failures: catalog.failures,
       providers: catalog.groups.map(group => ({ id: group.id, name: group.name, count: group.models.length, read: `models/${group.id}` })) }
   }],
   ['models/', async read => {
-    const models = (await main(read).context.sessionController.modelCatalog()).groups.find(group => group.id === read.rest)?.models
-    if (!models) throw new Error('Unknown model provider')
-    return list(read, (offset, count) => models.slice(offset, offset + count))
+    const items = (await models(main(read))).groups.find(group => group.id === read.rest)?.models
+    if (!items) throw new Error('Unknown model provider')
+    return list(read, (offset, count) => items.slice(offset, offset + count))
   }],
   ['feishu/', async read => {
     const source = trigger(read.host, read.rest.split('/')[0]!, read.ticketId)
@@ -270,7 +282,7 @@ const ROUTES: readonly Route[] = [
       body = message
     } else if (section === 'message' && part && /^\d+$/.test(part)) {
       const event = (await transcript(host, id))[Number(part)]
-      const entry = event && transcriptEntry(event)
+      const entry = event
       if (!entry) throw new Error('Unknown transcript entry')
       body = JSON.stringify(entry)
     } else if (section === 'report' && part) {
@@ -282,7 +294,7 @@ const ROUTES: readonly Route[] = [
     else if (section === 'result') body = latestReport(ticket)?.summary ?? ''
     else if (section === 'transcript') {
       body = (await transcript(host, id)).flatMap((event, index) => {
-        const entry = transcriptEntry(event)
+        const entry = event
         const said = entry?.message.content.map(block => block.type === 'text' ? block.text : `[${block.type}]`).join(' ') ?? ''
         return entry ? [{ type: entry.type, preview: preview(said).slice(0, 80), chars: JSON.stringify(entry).length,
           read: `ticket/${id}/message/${index}` }] : []

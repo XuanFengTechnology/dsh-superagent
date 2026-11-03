@@ -8,6 +8,12 @@ import { githubKind } from '../src/sources/github.ts'
 import type { Thread, Ticket, Trigger } from '../src/core/index.ts'
 
 const MEMBER = 'ou_alice'
+it('accepts absolute Windows executor workspaces without allowing drive-relative paths', () => {
+  for (const directory of ['C:\\work\\employees', 'D:/work/employees', '\\\\server\\share\\employees', '/srv/employees']) {
+    expect(SettingsSchema.parse({ executor: { directory } }).executor.directory).toBe(directory)
+  }
+  for (const directory of ['C:relative', 'relative/work', '\\relative']) expect(() => SettingsSchema.parse({ executor: { directory } })).toThrow()
+})
 const CHAT = 'oc_team'
 const OBSERVED = 'oc_1111111111111111111111111111'
 const feishuSource = (config: { chats: { chatId: string; listen: 'mentions' | 'all' }[]; directMessages: boolean }, enabled = true) => ({ enabled, config })
