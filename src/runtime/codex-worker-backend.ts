@@ -1,5 +1,5 @@
 /** Optional Codex workers share their owning host's Engine, state, Sources and outbox. */
-import { CodexSessions } from './codex-sessions.ts'
+import { CodexSessions, CodexReasoningEffort } from './codex-sessions.ts'
 import { CodexExecutor, type CodexExecutorHost } from './codex-executor.ts'
 import { connectCodex, type BackendCodexConfig } from './remote-codex.ts'
 import type { RuntimeSession, SessionSpec } from './ports.ts'
@@ -10,6 +10,7 @@ import { z } from 'zod'
 export const CodexWorkerOptions = z.object({
   sandbox: z.enum(['read-only', 'workspace-write', 'danger-full-access']).default('workspace-write'),
   imageInput: z.boolean().default(false),
+  reasoningEffort: CodexReasoningEffort.optional(),
 }).strict()
 import { ticketOfSession } from '../executor/dsh.ts'
 

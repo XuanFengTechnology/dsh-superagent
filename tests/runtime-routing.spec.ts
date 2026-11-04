@@ -96,6 +96,7 @@ it('requires explicit fresh source authorization for backend and routing configu
 it('keeps native worker permissions conservative unless the operator configures verified capabilities', () => {
   expect(CodexWorkerOptions.parse({})).toEqual({ sandbox: 'workspace-write', imageInput: false })
   expect(CodexWorkerOptions.parse({ sandbox: 'danger-full-access', imageInput: true })).toEqual({ sandbox: 'danger-full-access', imageInput: true })
-  for (const invalid of [{ sandbox: 'unrestricted' }, { imageInput: 'true' }, { env: { TOKEN: 'not-real' } }])
+  expect(CodexWorkerOptions.parse({ reasoningEffort: 'xhigh' })).toEqual({ sandbox: 'workspace-write', imageInput: false, reasoningEffort: 'xhigh' })
+  for (const invalid of [{ sandbox: 'unrestricted' }, { imageInput: 'true' }, { reasoningEffort: 'extreme' }, { reasoningEffort: null }, { env: { TOKEN: 'not-real' } }])
     expect(() => CodexWorkerOptions.parse(invalid)).toThrow()
 })

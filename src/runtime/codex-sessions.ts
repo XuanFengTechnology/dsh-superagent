@@ -20,6 +20,7 @@ const PREFIX = 'runtime:codex:session:'
 const inputText = (input: Input) => `[Superagent input ${digest(input.id)}]\n${input.text}`
 const terminal = (input: Input) => input.state === 'done' || input.state === 'cancelled'
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 1000)
+export const CodexReasoningEffort = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
 export interface CodexSessionOptions {
   store: RuntimeStore
   connection: CodexConnection
@@ -31,6 +32,8 @@ export interface CodexSessionOptions {
   sandbox: 'read-only' | 'workspace-write' | 'danger-full-access'
   approvalPolicy?: 'never' | 'on-request' | 'untrusted' | 'on-failure'
   imageInput?: boolean
+  /** Explicit per-turn policy, including resumed threads; unset preserves the model default. */
+  reasoningEffort?: z.infer<typeof CodexReasoningEffort>
   config?: Record<string, unknown>
   remote?: RemoteWorkspaces
 }
@@ -201,7 +204,7 @@ export class CodexSessions implements SessionRuntime {
     input.state = 'submitting'; input.notices = Object.fromEntries(Object.entries(notices).map(([name, value]) => [name, value.version])); this.save(saved)
     try {
       const result = await this.options.connection.request<{ turn: NativeTurn }>('turn/start', { threadId: saved.threadId,
-        collaborationMode: { mode: 'default', settings: { model: saved.model, reasoning_effort: null, developer_instructions: instructions } },
+        collaborationMode: { mode: 'default', settings: { model: saved.model, reasoning_effort: this.options.reasoningEffort ?? null, developer_instructions: instructions } },
         input: [{ type: 'text', text: inputText(input) }] })
       const current = this.read(id), active = current.inputs.find(item => item.id === input.id)!
       if (!result.turn?.id) throw new Error('Codex returned no turn ID')

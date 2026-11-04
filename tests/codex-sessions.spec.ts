@@ -8,16 +8,30 @@ import type { RuntimeEvent, RuntimeStore } from '../src/runtime/ports.ts'
 import { FakeCodex } from './fixtures/codex.ts'
 const stopping: CodexSessions[] = []
 afterEach(async () => { for (const sessions of stopping.splice(0)) await sessions.stop() })
-function harness(data = new Map<string, unknown>(), rpc = new FakeCodex(), authorize?: CodexSessionOptions['authorize']) {
+function harness(data = new Map<string, unknown>(), rpc = new FakeCodex(), authorize?: CodexSessionOptions['authorize'], reasoningEffort?: CodexSessionOptions['reasoningEffort']) {
   const store: RuntimeStore = { get: <T>(key: string) => structuredClone(data.get(key)) as T | undefined,
     set: (key, value) => { data.set(key, structuredClone(value)) }, keys: prefix => [...data.keys()].filter(key => key.startsWith(prefix)) }
   const events: RuntimeEvent[] = [], write = vi.fn(async (args: unknown) => ({ saved: z.object({ value: z.string() }).parse(args).value }))
   const sessions = new CodexSessions({ store, connection: rpc, sandbox: 'workspace-write', prompt: () => 'Keep task scope.',
-    authorize, tools: () => [{ name: 'write_once', description: 'Test write', schema: z.object({ value: z.string() }), execute: write }], onEvent: event => { events.push(event) } })
+    authorize, reasoningEffort, tools: () => [{ name: 'write_once', description: 'Test write', schema: z.object({ value: z.string() }), execute: write }], onEvent: event => { events.push(event) } })
   stopping.push(sessions)
   const spec = { id: 'worker-a', cwd: process.cwd(), role: 'worker' as const, model: 'test-model' }
   return { sessions, rpc, data, events, write, spec, store }
 }
+it.each([undefined, 'xhigh'] as const)('applies reasoning effort %s to every turn after thread reuse and restart', async effort => {
+  const h = harness(undefined, undefined, undefined, effort)
+  await h.sessions.ensure(h.spec); await h.sessions.deliver(h.spec.id, 'first', 'First')
+  h.rpc.finish('thread-1', 'turn-1')
+  await h.sessions.deliver(h.spec.id, 'followup', 'Follow up'); h.rpc.finish('thread-1', 'turn-2')
+  await h.sessions.stop()
+  const rpc = new FakeCodex(); rpc.threads = h.rpc.threads
+  const restored = harness(h.data, rpc, undefined, effort)
+  await restored.sessions.ensure(h.spec); await restored.sessions.deliver(h.spec.id, 'restart', 'After restart')
+  expect(rpc.calls.some(call => call.method === 'thread/start')).toBe(false)
+  const turns = [...h.rpc.calls, ...rpc.calls].filter(call => call.method === 'turn/start')
+  expect(turns).toHaveLength(3)
+  for (const call of turns) expect(call.params.collaborationMode.settings).toMatchObject({ model: h.spec.model, reasoning_effort: effort ?? null })
+})
 it('reuses the persistent thread and serializes followups while other sessions keep running', async () => {
   const h = harness(); await h.sessions.ensure(h.spec)
   await h.sessions.deliver('worker-a', 'one', 'First input')
