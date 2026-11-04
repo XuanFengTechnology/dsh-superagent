@@ -204,7 +204,7 @@ export class CodexHost implements SourceHost {
           models: async () => ({ default: { provider: 'codex', model: options.model }, failures: [], groups: [{ id: 'codex', name: 'Codex', models: await this.models() }] }),
         } }
       this.toolsHost = { context: { logger: { warn: (_format: string, ...args: unknown[]) => options.log?.(args.map(String).join(' ')) } } as MainToolsHost['context'],
-        engine: this.engine, store: this.store, prompts: this.prompts, sessions: this.sessions, settings: this.settings, assessor: this.assessor, resources,
+        engine: this.engine, store: this.store, prompts: this.prompts, sessions: this.sessions, settings: this.settings, assessor: this.assessor, resources, directResults: true,
         get github() { return host.context({ kind: 'github', health: ['github'] }) }, requestPass: () => this.passes.request(), sendReplies: () => this.outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
     } catch (error) { opened?.close(); this.release(); throw error }

@@ -417,6 +417,12 @@ it('relays a worker\'s report with its ticket card and the start of its summary,
   expect(notices().at(-1)).toMatchObject({ ticket_ended: { ticket_id: ticket.id, state: 'completed' } })
 })
 
+it('retains supervisor review in repository mode instead of exposing direct result delivery', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Evidence', delivery_text: 'Complete' })).rejects.toThrow()
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+})
+
 it('tells the main Session of the settings, prompts, requeues and unsubscriptions others made, never of its own', async () => {
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', args)
   const evaluation = h.runtime.store.settings().eval

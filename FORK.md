@@ -1,5 +1,9 @@
 # 玄凤科技 Superagent 基座
 
+## 0.1.0-xf.8: fewer orchestration turns (local development build)
+
+Standalone workers may provide a verified user-facing `delivery_text` with their ready report. Report, receipt and completion commit atomically through the existing outbox, without waking the main model to rewrite the result. Internal evidence stays separate, current source permission and retry rules still apply, and ambiguous/question/PR work retains supervisor delivery. Compact inherited prompts and resource descriptions reduce repeated input. See [measurement and migration limits](docs/014-token-efficiency.md). Native schema changes still require explicit session migration; no running employee is upgraded by this build.
+
 ## 0.1.0-xf.7: editable backend routing (local development build)
 
 A DSH primary can discover/probe its installed local Codex on an explicit authorized request, retain it across restarts, and route workers through the same Engine/Store/Source/outbox. Single-backend DSH and Codex hosts remain supported. Category defaults are a versioned editable policy; explicit task choices override defaults, while existing tickets stay pinned. Shared worker reservations prevent two backends from doubling concurrency. `SOURCE_BACKENDS_API=1` exposes fresh Source authorization and policy helpers. See [routing operation](docs/013-runtime-routing.md). No production employee is migrated by this build.

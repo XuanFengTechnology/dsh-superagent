@@ -605,6 +605,8 @@ These messages are steered into the main Session's turn:
 
 Other notices are injected without waking the main Session: `ticket_ended`, `settings_saved`, prompt saves, Trigger requeues, dropped Subscriptions and context follows. A settings notice names the block, changed paths and `read: settings/<block>`. The main Session receives no redundant notice for a save, requeue, unsubscribe or attach it performed itself.
 
+Standalone executor tools optionally accept `delivery_text` on a ready report. They atomically record the report and enqueue a result through `Engine.reply`/Outbox, omitting `worker_report` relay; the existing context-only `ticket_ended` notice remains. A missing destination rolls the transaction back. Questions, follow-up answers, undelivered inputs and followed-thread/PR work retain supervisor review. `ticket/<id>` exposes the current assignment's `result_delivery` receipt status on demand. `tests/codex-host.spec.ts` checks the saved model turn, destination, complete text, internal-evidence separation, permission gate, late retries and rollback; `tests/tools.spec.ts` checks repository mode retains review.
+
 Workers receive assignments and Inputs inline. The first message includes the title, up to 1,500 characters of assignment text and the source Trigger card. Inputs carry a Trigger card with up to 600 characters and `replies_to`, or plain Input text. Read pointers appear only for truncated content.
 
 ### Panel-only actions

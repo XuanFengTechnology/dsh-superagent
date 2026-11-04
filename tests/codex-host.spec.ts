@@ -71,6 +71,100 @@ it('delivers a verified result through the shared outbox and retains the origina
   expect(h.sent[1]!.channel.thread).toBe('dm')
   expect(h.host.store.tickets.get(ticket.id)!.ended).toBeTruthy()
 })
+it('queues a complete worker result without waking main, preserves internal evidence and prevents a late retry', async () => {
+  const h = await harness(); h.host.receive(h.message('direct'))
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))
+  await h.call('thread-1', 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: 'direct', title: 'Artifact', worktree_name: 'artifact', acknowledgement: '已接收。' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(1))
+  const ticket = h.host.store.tickets.open()[0]!, text = '完整结果。'.repeat(500)
+  h.rpc.finish('thread-1', h.rpc.threads.get('thread-1')!.turns[0]!.id)
+  const args = { state: 'ready', summary: 'Internal verification evidence.', delivery_text: text }
+  const id = h.rpc.call('thread-2', 'orchestrator_report', args)
+  await vi.waitFor(() => expect(h.rpc.replies.has(id)).toBe(true))
+  expect(h.rpc.replies.get(id).success).toBe(true)
+  expect(JSON.parse(h.rpc.replies.get(id).contentItems[0].text)).toMatchObject({ notification: 'outbox', reply: { status: 'pending' } })
+  await vi.waitFor(() => expect(h.sent).toHaveLength(2))
+  expect(h.sent[1]).toMatchObject({ text, ticketId: ticket.id, channel: { thread: 'dm', address: { reply_to: 'direct' } } })
+  expect(h.sent[1]!.text).not.toContain('Internal verification')
+  // Completion closes the worker; a late native retry cannot repeat the send.
+  h.rpc.replies.delete(id)
+  h.rpc.call('thread-2', 'orchestrator_report', args, id)
+  await vi.waitFor(() => expect(h.rpc.replies.has(id)).toBe(true))
+  expect(h.rpc.replies.get(id).success).toBe(false)
+  expect(h.rpc.replies.get(id).contentItems[0].text).toContain('outside the active turn')
+  await h.host.idle()
+  expect(h.sent).toHaveLength(2)
+  expect(h.rpc.threads.get('thread-1')!.turns).toHaveLength(1)
+  expect(h.host.store.tickets.get(ticket.id)!.ended).toBeTruthy()
+  // Inspect delivery only on demand, without repeating the report text in runtime notices.
+  h.host.receive({ ...h.message('status'), threads: [{ source: 'chat', id: 'status' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns).toHaveLength(2))
+  expect(await h.call('thread-1', 'orchestrator_read', { resource: `ticket/${ticket.id}` })).toMatchObject({ result_delivery: { status: 'sent' } })
+})
+
+it.each([
+  { state: 'progress' }, { state: 'blocked', human_action: 'Approve?' },
+  { state: 'ready', reply_to_trigger_id: 'guarded' }, { state: 'ready', pr_number: 1 },
+])('refuses direct delivery requiring main-session review: %j', async extra => {
+  const h = await harness(); h.host.receive(h.message('guarded'))
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))
+  await h.call('thread-1', 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: 'guarded', title: 'Artifact', worktree_name: 'artifact', acknowledgement: '已接收。' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(1))
+  const ticket = h.host.store.tickets.open()[0]!
+  const id = h.rpc.call('thread-2', 'orchestrator_report', { summary: 'Evidence', delivery_text: 'Complete', ...extra })
+  await vi.waitFor(() => expect(h.rpc.replies.has(id)).toBe(true))
+  expect(h.rpc.replies.get(id).success).toBe(false)
+  expect(h.host.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  expect(h.sent.every(message => message.kind === 'acknowledgement')).toBe(true)
+})
+
+it('rechecks current channel permission when delivering a direct result', async () => {
+  const h = await harness(); h.host.receive(h.message('permission'))
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))
+  await h.call('thread-1', 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: 'permission', title: 'Artifact', worktree_name: 'artifact', acknowledgement: '已接收。' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(1))
+  await vi.waitFor(() => expect(h.sent).toHaveLength(1))
+  const permission = vi.spyOn(h.host.sources, 'channelAllowed').mockReturnValue(false)
+  try {
+    const result = await h.call('thread-2', 'orchestrator_report', { state: 'ready', summary: 'Verified', delivery_text: 'Complete' })
+    await vi.waitFor(() => expect(h.host.store.replyStatus(result.reply.id)).toBe('dropped'))
+    expect(h.sent).toHaveLength(1)
+  } finally { permission.mockRestore() }
+})
+
+it.each(['pending-input', 'followed-thread'])('keeps %s work open instead of delivering a premature result', async kind => {
+  const h = await harness(); h.host.receive(h.message('unfinished'))
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))
+  await h.call('thread-1', 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: 'unfinished', title: 'Artifact', worktree_name: 'artifact', acknowledgement: '已接收。' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(1))
+  const ticket = h.host.store.tickets.open()[0]!
+  if (kind === 'pending-input') {
+    h.host.receive(h.message('new-input'))
+    await vi.waitFor(() => expect(h.host.store.tickets.get(ticket.id)!.undelivered.length).toBeGreaterThan(0))
+  } else h.host.engine.bindThread(ticket.id, { source: 'chat', id: 'related' }, false)
+  const id = h.rpc.call('thread-2', 'orchestrator_report', { state: 'ready', summary: 'Evidence', delivery_text: 'Complete' })
+  await vi.waitFor(() => expect(h.rpc.replies.has(id)).toBe(true))
+  expect(h.rpc.replies.get(id).success).toBe(false)
+  expect(h.host.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  expect(h.sent.every(message => message.kind === 'acknowledgement')).toBe(true)
+})
+
+it('rolls back direct completion if the existing reply gate refuses a destination', async () => {
+  const h = await harness(), message = h.message('no-channel'); delete message.channel
+  h.host.receive(message)
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))
+  await h.call('thread-1', 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: message.id, title: 'Artifact', worktree_name: 'artifact', acknowledgement: '已接收。' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(1))
+  const ticket = h.host.store.tickets.open()[0]!
+  const id = h.rpc.call('thread-2', 'orchestrator_report', { state: 'ready', summary: 'Verified', delivery_text: 'Complete' })
+  await vi.waitFor(() => expect(h.rpc.replies.has(id)).toBe(true))
+  expect(h.rpc.replies.get(id).success).toBe(false)
+  expect(h.host.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  expect(h.sent).toHaveLength(0)
+  // Omitting delivery_text still uses the original supervisor workflow.
+  await h.call('thread-2', 'orchestrator_report', { state: 'ready', summary: 'Verified; destination needs review.' })
+  expect(h.host.store.tickets.get(ticket.id)!.ended).toBeTruthy()
+})
 it('marks a disconnected native process unhealthy and exposes failure to the enclosing supervisor', async () => {
   const h = await harness(); const failure = new Error('Transport lost')
   h.rpc.emit('disconnect', failure)

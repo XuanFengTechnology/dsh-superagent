@@ -1,6 +1,6 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
+import { UserError, key, latestAssignment, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
@@ -22,36 +22,33 @@ import type { TextCache } from './cache.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
-  { name: 'tickets', holds: 'ticket cards, newest first; a card\'s state is person/review after a ready report, person/blocked or person/failed after those reports, person/answer with a question, person/delivery when an input could not reach the worker, working or working/queued while it works, idle once the worker ended its turn without a report, else how the ticket ended' },
-  { name: 'triggers', holds: 'trigger cards with where each went, newest first' },
-  { name: 'threads', holds: 'subscribed threads, newest activity first, with their labels, tickets, current assessment and polling errors' },
-  { name: 'thread/<key>', holds: 'one thread: its label and link, its tickets and latest decisions, and its triggers, newest first', executor: true },
+  { name: 'tickets', holds: 'newest cards; states: person/review (ready report), person/blocked, person/failed, person/answer (question), person/delivery (input failure), working, working/queued, idle (no report), or ended outcome' },
+  { name: 'triggers', holds: 'newest messages and destinations' },
+  { name: 'threads', holds: 'subscriptions by activity, tickets, assessment and errors' },
+  { name: 'thread/<key>', holds: 'label/link, tickets, decisions, newest messages', executor: true },
   { name: 'decisions', holds: 'decisions, newest first' },
-  { name: 'decision/<id>', holds: 'one decision with its audit' },
-  { name: 'ticket/<id>', holds: 'a ticket\'s card, the trigger, decision and threads it is tied to, its latest assignments with the start of each '
-    + 'report, and its inputs, newest first', executor: true },
+  { name: 'decision/<id>', holds: 'decision and audit' },
+  { name: 'ticket/<id>', holds: 'card, related ids, newest assignments/report excerpts and inputs', executor: true },
   { name: 'ticket/<id>/assignment', holds: 'its assignment text', executor: true },
-  { name: 'ticket/<id>/assignments', holds: 'its assignments, newest first, with the start of each report', executor: true },
+  { name: 'ticket/<id>/assignments', holds: 'newest assignments/report excerpts', executor: true },
   { name: 'ticket/<id>/inputs', holds: 'its inputs, newest first', executor: true },
   { name: 'ticket/<id>/result', holds: 'its latest report', executor: true },
-  { name: 'ticket/<id>/report/<id>', holds: 'the report of one of its assignments', executor: true },
-  { name: 'ticket/<id>/transcript', holds: 'its Executor Session\'s messages, newest first', executor: true },
+  { name: 'ticket/<id>/report/<id>', holds: 'assignment report', executor: true },
+  { name: 'ticket/<id>/transcript', holds: 'newest worker messages', executor: true },
   { name: 'ticket/<id>/message/<n>', holds: 'one message of that transcript', executor: true },
   { name: 'ticket/<id>/input/<id>', holds: 'one input it was delivered', executor: true },
-  { name: 'trigger/<id>', holds: 'a trigger\'s text, where it went, the message it replies to and the messages around it on its thread',
+  { name: 'trigger/<id>', holds: 'text, destination, replied-to message and thread context',
     executor: true },
-  { name: 'settings', holds: 'settings by block, each with the revision a save names: the small blocks whole, the Policy and the Source '
-    + 'instances summarized' },
-  { name: 'settings/<block>', holds: 'one settings block whole, as orchestrator_settings_save takes it: policy, eval, executor, pause or '
-    + 'source:<id>' },
-  { name: 'prompts', holds: 'the prompt revision each Session reads, the skills, and the saved versions' },
-  { name: 'prompts/<revision>', holds: 'one prompt version by number, or current, the one the Session works under', executor: true },
-  { name: 'prompts/defaults', holds: 'the built-in prompt configuration, and the built-in parts by the key an override names' },
-  { name: 'prompt-preview/<id>', holds: 'a composed prompt that orchestrator_prompts_save previewed' },
+  { name: 'settings', holds: 'block revisions/values; policy and Sources summarized' },
+  { name: 'settings/<block>', holds: 'full saveable block: policy, eval, executor, pause, source:<id>' },
+  { name: 'prompts', holds: 'active revisions, skills, saved versions' },
+  { name: 'prompts/<revision>', holds: 'version number or current', executor: true },
+  { name: 'prompts/defaults', holds: 'built-in config and override keys/text' },
+  { name: 'prompt-preview/<id>', holds: 'composed preview from prompt save' },
   { name: 'models', holds: 'model providers, the DSH default and each role\'s model' },
   { name: 'models/<provider>', holds: 'one provider\'s models' },
-  { name: 'feishu/<trigger-id>/…', holds: 'a Feishu original, as the dsh-superagent-feishu skill describes', executor: true },
-  { name: 'github/…', holds: 'a GitHub original, as the dsh-superagent-github skill describes', executor: true },
+  { name: 'feishu/<trigger-id>/…', holds: 'original (dsh-superagent-feishu skill)', executor: true },
+  { name: 'github/…', holds: 'original (dsh-superagent-github skill)', executor: true },
 ]
 export const resourceGrammar = (executor: boolean): string => RESOURCES.filter(resource => !executor || resource.executor)
   .map(resource => `${resource.name}: ${resource.holds}`).join('; ')
@@ -262,7 +259,9 @@ const ROUTES: readonly Route[] = [
         ({ thread: key, ...context ? { context: true } : {}, ...bound.has(key) ? { bound: true } : {} })
       const threads = [...subscribed.map(thread => marked(thread.key, !!thread.context?.includes(id))),
         ...[...bound].filter(key => !subscribed.some(thread => thread.key === key)).map(key => marked(key, false))]
-      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId), ...retry }
+      const delivery = host.store.get<string>(`runtime:result-delivery:${ticket.id}:${latestAssignment(ticket)?.id}`)
+      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId), ...retry,
+        ...(delivery ? { result_delivery: { reply_id: delivery, status: host.store.replyStatus(delivery) ?? 'unknown' } } : {}) }
     }
     if (section === 'assignments' || section === 'inputs') {
       if (part !== undefined) throw new Error('Unknown context resource')
