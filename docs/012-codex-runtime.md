@@ -64,3 +64,5 @@ pnpm exec vitest run tests/codex-live.spec.ts -t 'native image generation artifa
 ```
 
 Supply the host's working proxy environment when required; do not hard-code an operator's proxy into shared code. Desktop connectivity does not establish connectivity for a newly spawned CLI. `SUPERAGENT_LIVE_EVIDENCE` optionally writes safe verification metrics to an operator-chosen path. The test uses a temporary workspace and no platform/customer messages. No production employee has been migrated by this implementation.
+
+Operator deployment may set runtime:codex:worker-options to an explicit sandbox and verified imageInput flag for routed Codex workers. Defaults remain workspace-write and false. Only these two validated fields are accepted; chat attachment/routing tools cannot edit them. Preserve the employee's existing authorization during migration and verify model image input before enabling it. Apply changes at a stopped boundary and explicitly migrate any existing native sessions whose permissions change.

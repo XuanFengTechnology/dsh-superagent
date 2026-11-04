@@ -6,6 +6,7 @@ import { Store } from '../src/app/store.ts'
 import { RoutedExecutor, requestedBackend, requestedWork, routingPolicy, saveRoutingPolicy, type BackendKind, type RoutedBackend } from '../src/runtime/routing.ts'
 import { backendTools, type BackendManager } from '../src/runtime/backend-tools.ts'
 import { WorkerSlots } from '../src/executor/dsh.ts'
+import { CodexWorkerOptions } from '../src/runtime/codex-worker-backend.ts'
 import type { AssessmentOutcome, Ticket, Trigger } from '../src/core/index.ts'
 
 const cleanup: (() => void)[] = []
@@ -91,4 +92,10 @@ it('requires explicit fresh source authorization for backend and routing configu
   authorize.mockRejectedValue(new Error('Access revoked'))
   await expect(update.execute({ trigger_id: 'request', base_revision: 1, routes: { image: 'codex' } }, abort.signal)).rejects.toThrow('Access revoked')
   expect(routingPolicy(h.store).routes.image).toBe('dsh')
+})
+it('keeps native worker permissions conservative unless the operator configures verified capabilities', () => {
+  expect(CodexWorkerOptions.parse({})).toEqual({ sandbox: 'workspace-write', imageInput: false })
+  expect(CodexWorkerOptions.parse({ sandbox: 'danger-full-access', imageInput: true })).toEqual({ sandbox: 'danger-full-access', imageInput: true })
+  for (const invalid of [{ sandbox: 'unrestricted' }, { imageInput: 'true' }, { env: { TOKEN: 'not-real' } }])
+    expect(() => CodexWorkerOptions.parse(invalid)).toThrow()
 })

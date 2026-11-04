@@ -4,6 +4,13 @@ import { CodexExecutor, type CodexExecutorHost } from './codex-executor.ts'
 import { connectLocalCodex, type LocalCodexConfig } from './local-codex.ts'
 import type { RuntimeSession, SessionSpec } from './ports.ts'
 import type { Tool } from '../app/tools/tool.ts'
+import { z } from 'zod'
+
+/** External operator deployment policy; chat backend-attachment tools cannot set these options. */
+export const CodexWorkerOptions = z.object({
+  sandbox: z.enum(['read-only', 'workspace-write', 'danger-full-access']).default('workspace-write'),
+  imageInput: z.boolean().default(false),
+}).strict()
 import { ticketOfSession } from '../executor/dsh.ts'
 
 export interface CodexWorkerHost extends Omit<CodexExecutorHost, 'sessions' | 'model' | 'routed'> {
@@ -46,7 +53,8 @@ export class CodexWorkerBackend {
       await reauthorize?.()
       signal?.throwIfAborted(); if (this.host.closing()) throw new Error('Host stopped during backend connection')
       this.config = config
-      this.sessions = new CodexSessions({ store: this.host.store, connection: rpc, sandbox: 'workspace-write', imageInput: false,
+      const workerOptions = CodexWorkerOptions.parse(this.host.store.get('runtime:codex:worker-options') ?? {})
+      this.sessions = new CodexSessions({ store: this.host.store, connection: rpc, ...workerOptions,
         prompt: spec => this.host.prompt(spec), tools: session => this.host.tools(session),
         authorize: (sessionId, requestId) => {
           if (this.host.closing() || this.host.paused()) throw new Error('Host paused or stopping')
