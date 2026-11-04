@@ -1,5 +1,9 @@
 # 玄凤科技 Superagent 基座
 
+## 0.1.0-xf.7: editable backend routing (local development build)
+
+A DSH primary can discover/probe its installed local Codex on an explicit authorized request, retain it across restarts, and route workers through the same Engine/Store/Source/outbox. Single-backend DSH and Codex hosts remain supported. Category defaults are a versioned editable policy; explicit task choices override defaults, while existing tickets stay pinned. Shared worker reservations prevent two backends from doubling concurrency. `SOURCE_BACKENDS_API=1` exposes fresh Source authorization and policy helpers. See [routing operation](docs/013-runtime-routing.md). No production employee is migrated by this build.
+
 ## 0.1.0-xf.6: Codex runtime (local development build)
 
 Adds `dsh-superagent/codex`, using the existing Engine, persistent Store, Effects, Outbox, routing/report tools and Source contracts. A pinned Codex app-server runs one persistent main thread and one thread per ticket, with journaled inputs, tool receipts and conservative recovery. Portable Source tools coexist with the legacy DSH interface. DSH's entry and task rules remain in place. See [runtime operation and limits](docs/012-codex-runtime.md). This change does not publish artifacts or migrate production employees.

@@ -64,8 +64,8 @@ export interface ResourceHost {
   readonly masterId: string
   readonly context?: Context
   readonly runtimeResources?: {
-    transcript(sessionId: string): Promise<(TranscriptEntry | undefined)[]>
-    models(): Promise<{ default: unknown; failures: unknown; groups: { id: string; name: string; models: unknown[] }[] }>
+    transcript(sessionId: string): Promise<(TranscriptEntry | undefined)[] | undefined>
+    models?(): Promise<{ default: unknown; failures: unknown; groups: { id: string; name: string; models: unknown[] }[] }>
   }
   promptVersion(sessionId: string): PromptVersion
   /** Whether a Session may read `revision` (the revision it currently runs under or any revision it ran under previously). */
@@ -116,13 +116,14 @@ const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, ...trigger.participant ? { participant: trigger.participant } : {}, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
 async function transcript(host: ResourceHost, ticketId: string) {
-  if (host.runtimeResources) return host.runtimeResources.transcript(workerSessionId(ticketId))
+  const native = await host.runtimeResources?.transcript(workerSessionId(ticketId))
+  if (native) return native
   if (!host.context) throw new Error('Session history is unavailable')
   return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events.map(transcriptEntry)
 }
 export interface TranscriptEntry { type: string; message: { role: string; content: { type: string; text?: string }[] } }
 async function models(host: ResourceHost) {
-  if (host.runtimeResources) return host.runtimeResources.models()
+  if (host.runtimeResources?.models) return host.runtimeResources.models()
   if (!host.context) throw new Error('Model catalog is unavailable')
   return host.context.sessionController.modelCatalog()
 }

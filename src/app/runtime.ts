@@ -20,7 +20,7 @@ import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId, WorkerSlots, mandateInstructions } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -44,6 +44,11 @@ import { Sessions } from './sessions.ts'
 import { SourcePromptSections } from './source-prompt-sections.ts'
 import { dshRuntimeSession } from '../runtime/dsh-session.ts'
 import type { RuntimeSourceTools } from '../sources/host.ts'
+import type { RuntimeSession } from '../runtime/ports.ts'
+import { RoutedExecutor, saveRoutingPolicy } from '../runtime/routing.ts'
+import { CodexWorkerBackend } from '../runtime/codex-worker-backend.ts'
+import { backendTools, assertBackendAuthorization } from '../runtime/backend-tools.ts'
+import type { Tool } from './tools/tool.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
@@ -68,7 +73,9 @@ export class Runtime extends Service implements SourceHost {
   readonly commands: Commands
   readonly sessions: Sessions
   readonly settings: Settings
-  readonly executor: DshExecutor
+  readonly executor: RoutedExecutor
+  private readonly dshExecutor: DshExecutor
+  readonly codexWorkers: CodexWorkerBackend
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
   readonly engine: Engine
@@ -78,10 +85,34 @@ export class Runtime extends Service implements SourceHost {
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   readonly masterId: string
   private readonly promptSections = new SourcePromptSections()
+  private readonly portableTools = new Map<string, RuntimeSourceTools>()
+  private readonly portableGuards = new Set<(session: RuntimeSession, name: string) => string | undefined>()
+  private readonly backendAuthorizers = new Map<string, (trigger: Trigger, signal: AbortSignal) => Promise<void>>()
   registerPromptSection(name: string, render: () => string): () => void { return this.promptSections.register(name, render) }
   registerSessionTools(...args: Parameters<Sessions['registerSessionTools']>): () => void { return this.sessions.registerSessionTools(...args) }
   registerRuntimeTools(namespace: string, factory: RuntimeSourceTools): () => void {
-    return this.sessions.registerSessionTools(namespace, (agent, ticket) => factory(dshRuntimeSession(agent), ticket))
+    const dispose = this.sessions.registerSessionTools(namespace, (agent, ticket) => factory(dshRuntimeSession(agent), ticket))
+    this.portableTools.set(namespace, factory)
+    return () => { dispose(); this.portableTools.delete(namespace) }
+  }
+  registerBackendAuthorizer(source: string, check: (trigger: Trigger, signal: AbortSignal) => Promise<void>): () => void {
+    if (this.backendAuthorizers.has(source)) throw new Error('Backend authorizer already registered')
+    this.backendAuthorizers.set(source, check); return () => { this.backendAuthorizers.delete(source) }
+  }
+  registerToolGuard(guard: (session: RuntimeSession, name: string) => string | undefined): () => void { this.portableGuards.add(guard); return () => { this.portableGuards.delete(guard) } }
+  private runtimeTools(): Tool[] {
+    return backendTools({ list: () => this.executor.list(), policy: () => this.executor.policy(), update: (revision, patch, requestId) => saveRoutingPolicy(this.store, revision, patch, requestId), trigger: id => this.store.triggers.get(id),
+      authorize: async (trigger, _kind, signal) => {
+        if (this.paused() || !this.sources.scope(trigger).listened) throw new Error('Source authorization is unavailable')
+        const check = this.backendAuthorizers.get(trigger.source)
+        if (!check) throw new Error('Source does not authorize local backend connection')
+        await check(trigger, signal)
+        assertBackendAuthorization(this.store, this.sources, trigger)
+      }, attach: async (kind, signal, reauthorize) => {
+        if (kind === 'codex') await this.codexWorkers.attach(signal, reauthorize)
+        else await reauthorize()
+        return { connected: true, backend: kind, available: this.executor.list() }
+      } })
   }
   private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
@@ -105,6 +136,8 @@ export class Runtime extends Service implements SourceHost {
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
+      if (store.get('runtime:kind') === 'codex') throw new Error('This state belongs to a Codex primary; migrate explicitly before changing the primary host')
+      const routed = this.executor = new RoutedExecutor(store, 'dsh')
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
@@ -126,17 +159,54 @@ export class Runtime extends Service implements SourceHost {
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
-        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
+        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link, runtimeResources: {
+          transcript: async id => {
+            const ticket = store.tickets.get(id.slice('worker-'.length))
+            if (!ticket || !routed.owns(ticket, 'codex')) return undefined
+            return (await this.codexWorkers.turns(id)).flatMap(turn => (turn.items ?? []).flatMap(item => {
+              if (item.type === 'agentMessage') return [{ type: 'assistant/message', message: { role: 'assistant', content: [{ type: 'text', text: item.text ?? '' }] } }]
+              if (item.type === 'userMessage') return [{ type: 'user/message', message: { role: 'user', content: item.content ?? [] } }]
+              return []
+            }))
+          },
+        } }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
-        lifetime: this.lifetime, completeWorkerPrompt: machine.standalone, sourceInstructions: () => this.promptSections.render(),
+        owns: ticket => routed.owns(ticket, 'dsh'),
+        lifetime: this.lifetime, completeWorkerPrompt: machine.standalone, sourceInstructions: ticket => `${this.promptSections.render()}\n${ticket ? '' : routed.instructions()}`,
         closing: () => this.closing(), environment,
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : [...mainTools(this.toolHost, agent), ...this.runtimeTools()] })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
-      this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
+      const slots = new WorkerSlots(() => [...(this.dshExecutor?.activeTickets() ?? []), ...(this.codexWorkers?.activeTickets() ?? [])], () => store.settings().executor.maxWorkers)
+      this.dshExecutor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine, slots,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
-        repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+        owns: ticket => routed.owns(ticket, 'dsh'), repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+      routed.register({ kind: 'dsh', executor: this.dshExecutor, available: () => !this.closing() })
+      const codexHealth = board.claim('backend:codex')
+      this.codexWorkers = new CodexWorkerBackend({ store, get engine() { return runtime.engine }, effects, slots, stateDir: machine.stateDir,
+        lifetime: this.lifetime, paused: () => this.paused(), closing: () => this.closing(), owns: ticket => routed.owns(ticket, 'codex'),
+        sourceLink: link, relay: (id, text) => sessions.relay(id, text),
+        allowed: id => { const ticket = store.tickets.get(id), origin = ticket && store.triggers.get(ticket.origin.triggerId); return !!origin && !origin.meta.offline_backlog && sources.scope(origin).listened },
+        prompt: spec => {
+          const ticket = store.tickets.get(spec.id.slice('worker-'.length))!, version = prompts.current()
+          const revisions = store.get(KV.sessions.prompts(spec.id)) ?? []
+          if (revisions.at(-1) !== version.revision) store.set(KV.sessions.prompts(spec.id), [...revisions, version.revision])
+          return `${prompts.compose(version.config, 'worker', environment(ticket))}\n${mandateInstructions(ticket.mandate, true)}\n${this.promptSections.render()}\n`
+            + prompts.skills(version.config).map(([name, text]) => `Operational skill ${name}:\n${text}`).join('\n')
+        }, tools: session => {
+          const ticket = store.tickets.get(session.id.slice('worker-'.length))!
+          const result = executorTools(this.toolHost, ticket)
+          for (const [namespace, factory] of this.portableTools) for (const tool of factory(session, ticket)) {
+            if (!tool.name.startsWith(`${namespace}_`)) throw new Error('Source tool is outside its namespace')
+            result.push(tool)
+          }
+          return result.map(tool => ({ ...tool, execute: async (args, signal) => {
+            for (const guard of this.portableGuards) { const denied = guard(session, tool.name); if (denied) throw new Error(denied) }
+            return tool.execute(args, signal)
+          } }))
+        }, report: (ready, detail) => codexHealth.set({ state: ready ? 'ready' : 'error', detail }) })
+      routed.register({ kind: 'codex', executor: this.codexWorkers.executor, available: () => this.codexWorkers.available(), configured: () => this.codexWorkers.configured() })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
@@ -215,15 +285,17 @@ export class Runtime extends Service implements SourceHost {
       return
     }
     this.sessions.install()
-    this.executor.install()
+    this.dshExecutor.install()
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
-    this.executor.resume()
+    this.dshExecutor.resume()
     this.passes.start()
     this.effects.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
+    // A missing optional backend must not delay receipt or ordinary DSH conversations.
+    void this.codexWorkers.restore()
   }
   private httpHost(): HttpHost {
     const runtime = this
@@ -240,13 +312,14 @@ export class Runtime extends Service implements SourceHost {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
+      await this.codexWorkers.stop()
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
-      await this.executor.shutdown()
-      this.executor.dispose()
+      await this.dshExecutor.shutdown()
+      this.dshExecutor.dispose()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()
       await this.ctx.sessionPersistence.flush()

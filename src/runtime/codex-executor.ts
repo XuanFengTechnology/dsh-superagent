@@ -23,6 +23,11 @@ export interface CodexExecutorHost {
   lifetime: AbortSignal
   paused(): boolean
   closing(): boolean
+  owns?(ticket: Ticket): boolean
+  slots?: WorkerSlots
+  model?(): string
+  /** Separate queues when another executor shares this Store/Effects instance. */
+  routed?: boolean
   relay(id: string, text: string): void
   sourceLink(trigger: Trigger): Promise<{ source_url?: string; source_url_read?: string }>
 }
@@ -31,19 +36,19 @@ const deliveryKey = (requestId: string) => `runtime:codex:delivery:${requestId}`
 export class CodexExecutor implements Executor {
   private readonly slots: WorkerSlots
   constructor(private readonly host: CodexExecutorHost) {
-    this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => host.sessions.status(workerSessionId(ticket.id)) !== 'idle').map(ticket => ticket.id),
+    this.slots = host.slots ?? new WorkerSlots(() => this.activeTickets(),
       () => host.store.settings().executor.maxWorkers)
-    host.effects.handle('launch', payload => this.launch(payload.ticketId, payload.assignmentId), { limit: () => host.paused() ? 0 : this.slots.launches() })
-    host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
+    host.effects.handle(host.routed ? 'codexLaunch' : 'launch', payload => this.launch(payload.ticketId, payload.assignmentId), { limit: () => host.paused() ? 0 : this.slots.launches() })
+    host.effects.handle(host.routed ? 'codexDelivery' : 'delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
   }
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
     return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.stateDir) }
   }
-  start(ticket: Ticket, assignment: Assignment): void { this.host.effects.enqueue('launch', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id }) }
-  deliver(ticket: Ticket, _assignment: Assignment): void { this.host.effects.enqueue('delivery', ticket.id, { ticketId: ticket.id }) }
+  start(ticket: Ticket, assignment: Assignment): void { this.host.effects.enqueue(this.host.routed ? 'codexLaunch' : 'launch', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id }) }
+  deliver(ticket: Ticket, _assignment: Assignment): void { this.host.effects.enqueue(this.host.routed ? 'codexDelivery' : 'delivery', ticket.id, { ticketId: ticket.id }) }
   private current(ticketId: string, assignmentId: string): Ticket | undefined {
     const ticket = this.host.store.tickets.get(ticketId)
-    return ticket && liveTicket(ticket) && latestAssignment(ticket)?.id === assignmentId ? ticket : undefined
+    return ticket && (!this.host.owns || this.host.owns(ticket)) && liveTicket(ticket) && latestAssignment(ticket)?.id === assignmentId ? ticket : undefined
   }
   private authorized(ticketId: string, assignmentId: string): void {
     if (this.host.closing() || this.host.paused()) throw new Later('Runtime is stopping or paused')
@@ -51,7 +56,7 @@ export class CodexExecutor implements Executor {
   }
   private async ensure(ticket: Ticket): Promise<void> {
     await this.host.sessions.ensure({ id: workerSessionId(ticket.id), cwd: ticket.execution!.directory, role: 'worker',
-      model: this.host.store.settings().executor.model?.model })
+      model: this.host.model?.() ?? this.host.store.settings().executor.model?.model })
   }
   private async prepareDirectory(ticket: Ticket): Promise<void> {
     const directory = ticket.execution!.directory
@@ -163,6 +168,7 @@ export class CodexExecutor implements Executor {
   }
   async resume(): Promise<void> {
     for (const ticket of this.host.store.tickets.open()) {
+      if (this.host.owns && !this.host.owns(ticket)) continue
       const assignment = latestAssignment(ticket)
       if (!assignment) continue
       if (assignment.state === 'running') {
@@ -171,5 +177,6 @@ export class CodexExecutor implements Executor {
       } else if (assignment.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, assignment)
     }
   }
-  activeCount(): number { return this.host.store.tickets.open().filter(ticket => this.host.sessions.status(workerSessionId(ticket.id)) !== 'idle').length }
+  activeTickets(): string[] { return this.host.store.tickets.open().filter(ticket => (!this.host.owns || this.host.owns(ticket)) && this.host.sessions.status(workerSessionId(ticket.id)) !== 'idle').map(ticket => ticket.id) }
+  activeCount(): number { return this.activeTickets().length }
 }

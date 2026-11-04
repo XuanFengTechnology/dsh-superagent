@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
+import * as localCodex from '../src/runtime/local-codex.ts'
+import { FakeCodex } from './fixtures/codex.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
@@ -135,7 +137,10 @@ async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归')) {
   const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
   return { trigger, ticket, sessionId: `worker-${ticket.id}` }
 }
+let codex: FakeCodex
 beforeEach(async () => {
+  codex = new FakeCodex()
+  vi.spyOn(localCodex, 'connectLocalCodex').mockResolvedValue({ rpc: codex, config: { executable: process.execPath, model: 'test-model', version: 'fixture' } })
   directory = mkdtempSync(join(tmpdir(), 'orchestrator-runtime-'))
   vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : args[1]?.includes('/pulls/') ? { state: 'open', user: { login: 'agent-bot' }, html_url: 'https://github.com/acme/widgets/pull/' + args[1].split('/').at(-1), head: { ref: `agent/${String(runtime.store.tickets.list()[0]?.execution?.name)}`, sha: 'head-1', repo: { full_name: 'acme/widgets' } } } : { default_branch: 'master', permissions: { push: true } })
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ users: [{ member_id: MEMBER, name: 'Alice' }], has_more: false })
@@ -216,6 +221,67 @@ beforeEach(async () => {
   deliveries.mockClear()
 })
 afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
+
+it('connects Codex from DSH, applies editable routes, and keeps receipts and worker ownership in one host', async () => {
+  const check = vi.fn(async () => {})
+  runtime.registerBackendAuthorizer('feishu', check)
+  const connect = feishu('connect', '接入本机的 Codex')
+  await receive(connect)
+  await runTool(runtime.masterId, 'runtime_backend_attach', { trigger_id: connect.id, backend: 'codex' })
+  expect(localCodex.connectLocalCodex).toHaveBeenCalledTimes(1)
+  expect(check.mock.calls.length).toBeGreaterThanOrEqual(2)
+  expect(runtime.store.get('runtime:backends:codex')).toMatchObject({ model: 'test-model' })
+  const request = feishu('image', '生成一张插画')
+  await receive(request)
+  const accepted = await route({ kind: 'accept', trigger_id: request.id, title: '插画', worktree_name: 'illustration', acknowledgement: '已接单，开始制作插画。', work_kind: 'image' })
+  const ticket = runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!
+  await vi.waitFor(() => expect(codex.threads.size).toBe(1))
+  expect(ticket.execution?.backend).toBe('codex')
+  expect(agents.has(`worker-${ticket.id}`)).toBe(false)
+  expect(agents.has(runtime.masterId)).toBe(true)
+  expect(runtime.receive(request)).toBe('duplicate')
+  const update = feishu('policy', '以后生图默认用 DSH')
+  await receive(update)
+  await runTool(runtime.masterId, 'runtime_routing_update', { trigger_id: update.id, base_revision: 0, routes: { image: 'dsh' } })
+  expect(runtime.executor.policy().routes.image).toBe('dsh')
+  expect((sections.get(runtime.masterId)!.text as (context: object) => string)({})).toContain('"image":"dsh"')
+  const second = feishu('second-image', '再生成另外一张插画')
+  await receive(second)
+  const next = await route({ kind: 'accept', trigger_id: second.id, title: '另一张插画', worktree_name: 'second-illustration', acknowledgement: '已接单，制作另一张插画。', work_kind: 'image' })
+  const secondId = (next.ticket as { ticket_id: string }).ticket_id
+  expect(runtime.store.tickets.get(secondId)?.execution?.backend).toBe('dsh')
+  expect(agents.has(`worker-${secondId}`)).toBe(true)
+  expect(runtime.store.tickets.get(ticket.id)?.execution?.backend).toBe('codex')
+  // A DSH session opened with the Codex ticket's ID cannot perform its work.
+  await runtime.sessions.ensure(`worker-${ticket.id}`, ticket.execution!.directory, 'wrong backend', 'worker')
+  expect(guards.get(`worker-${ticket.id}`)!()).toContain('another backend')
+  const thread = codex.threads.values().next().value!
+  const callId = codex.call(thread.id, 'orchestrator_report', { state: 'ready', summary: '插画已验证。' })
+  await vi.waitFor(() => expect(codex.replies.get(callId)?.success).toBe(true))
+  await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '插画已完成并验证。' })
+  expect(runtime.store.tickets.get(ticket.id)?.ended).toBeTruthy()
+})
+
+it('does not register a backend if source permission is revoked during its probe', async () => {
+  let authorized = true
+  runtime.registerBackendAuthorizer('feishu', async () => { if (!authorized) throw new Error('Access revoked') })
+  vi.mocked(localCodex.connectLocalCodex).mockImplementationOnce(async () => {
+    authorized = false; return { rpc: codex, config: { executable: process.execPath, model: 'test-model', version: 'fixture' } }
+  })
+  const request = feishu('connect', '接入本机 Codex'); await receive(request)
+  await expect(runTool(runtime.masterId, 'runtime_backend_attach', { trigger_id: request.id, backend: 'codex' })).rejects.toThrow('Access revoked')
+  expect(runtime.codexWorkers.available()).toBe(false)
+  expect(runtime.codexWorkers.configured()).toBe(false)
+  expect((await acceptedTicket(feishu('next', '普通工作'))).ticket.execution?.backend).toBe('dsh')
+})
+
+it('does not let observed group text bypass the explicit configuration gate', async () => {
+  runtime.registerBackendAuthorizer('feishu', async () => {})
+  const request = feishu('observed-connect', '接入本机 Codex', { mentions: [], sender_id: 'unlisted-person' })
+  await receive(request)
+  await expect(runTool(runtime.masterId, 'runtime_backend_attach', { trigger_id: request.id, backend: 'codex' })).rejects.toThrow('explicit request')
+  expect(localCodex.connectLocalCodex).not.toHaveBeenCalled()
+})
 
 it('includes current authenticated source policy inside complete main and worker prompts without saving it into role history', async () => {
   let policy = 'Authenticated test identity A; mandatory conduct.'
@@ -1791,14 +1857,14 @@ it('gives the Assignment a restart starts the messages the replaced one had deli
   expect(sent()).toBe(2)
 })
 
-it('ends the main Session\'s prompt with its Policy section, each rule on one line, and says orchestrator_eval holds no rules', async () => {
+it('keeps each Policy rule on one line before trusted runtime extensions, and says orchestrator_eval holds no rules', async () => {
   const settings = runtime.store.settings()
   const rules = settings.policy.rules.map(rule => rule.id === 'copy'
     ? { ...rule, name: 'Copy\nfixes', instruction: 'Fix typos.\n- Keep the tone.\n\n## Not a heading' } : rule)
   await runtime.settings.save('policy', { ...settings.policy, rules }, runtime.store.blockRevision('policy'), 'panel')
   const prompt = (sections.get(runtime.masterId)!.text as (context: object) => string)({})
-  const policy = prompt.slice(prompt.indexOf('## Policy'))
-  // Nothing follows the section, whose lines after its head are exactly the enabled rules.
+  const policy = prompt.slice(prompt.indexOf('## Policy'), prompt.indexOf('## Authenticated source policy:'))
+  expect(prompt).toContain('Current routing policy:')
   expect(policy.trimEnd().split('\n').slice(2)).toEqual(runtime.store.settings().policy.rules.filter(rule => rule.enabled)
     .map(rule => rule.id === 'copy' ? '- Copy fixes (copy): Fix typos. - Keep the tone. ## Not a heading' : `- ${rule.name} (${rule.id}): ${rule.instruction}`))
   expect(prompt.indexOf('## Policy')).toBeGreaterThan(prompt.indexOf('Execution environment'))

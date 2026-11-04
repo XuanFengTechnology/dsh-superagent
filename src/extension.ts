@@ -14,6 +14,10 @@ export const SOURCE_PARTICIPANT_API = 1
 export const SOURCE_TOOLS_API = 1
 /** Portable session image/tool capability; legacy Agent-bound factories remain available. */
 export const SOURCE_RUNTIME_TOOLS_API = 1
+/** Shared configurable routing and fresh Source authorization for installed backend attachment. */
+export const SOURCE_BACKENDS_API = 1
+export { routingPolicy, saveRoutingPolicy } from './runtime/routing.ts'
+export type { BackendKind, WorkKind, RoutingPolicy } from './runtime/routing.ts'
 export type { RuntimeSourceTools } from './sources/host.ts'
 export type { RuntimeSession } from './runtime/ports.ts'
 export type { SourceSessionTools } from './sources/host.ts'

@@ -35,7 +35,8 @@ export interface SessionsHost {
   /** Standalone workers must not inherit a coding-only host persona. */
   readonly completeWorkerPrompt?: boolean
   /** Trusted source extensions; resolved afresh on every model request, including complete prompts. */
-  sourceInstructions?(): string
+  sourceInstructions?(ticket?: Ticket): string
+  owns?(ticket: Ticket): boolean
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
@@ -274,7 +275,7 @@ export class Sessions {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate, host.completeWorkerPrompt) : ''}\n${host.sourceInstructions?.() ?? ''}`
+      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate, host.completeWorkerPrompt) : ''}\n${host.sourceInstructions?.(current) ?? ''}`
     }, ...(master || host.completeWorkerPrompt ? { complete: true } : {}) })
   }
   private async decorate(agent: Agent): Promise<void> {
@@ -338,6 +339,7 @@ export class Sessions {
     const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
       const current = store.tickets.get(ticketId)
+      if (current && this.host.owns && !this.host.owns(current)) return 'Ticket belongs to another backend; use its existing native session'
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
     })]
   }

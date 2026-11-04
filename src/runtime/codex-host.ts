@@ -31,6 +31,8 @@ import { KV } from '../kv.ts'
 import { CodexRpc, type CodexConnection, type CodexProcessOptions } from './codex-rpc.ts'
 import { CodexSessions, type CodexSessionOptions } from './codex-sessions.ts'
 import { CodexExecutor } from './codex-executor.ts'
+import { RoutedExecutor, saveRoutingPolicy } from './routing.ts'
+import { backendTools, assertBackendAuthorization } from './backend-tools.ts'
 import type { RuntimeSession, SessionSpec } from './ports.ts'
 
 export interface CodexHostOptions {
@@ -53,7 +55,8 @@ export class CodexHost implements SourceHost {
   readonly effects: Effects
   readonly settings: Settings
   readonly engine: Engine
-  readonly executor: CodexExecutor
+  readonly executor: RoutedExecutor
+  private readonly codexExecutor: CodexExecutor
   readonly assessor: MasterAssessor
   readonly passes: Passes
   readonly outbox: Outbox
@@ -74,12 +77,14 @@ export class CodexHost implements SourceHost {
   private readonly sourcePrompts = new SourcePromptSections()
   private readonly sourceTools = new Map<string, RuntimeSourceTools>()
   private readonly guards = new Set<(session: RuntimeSession, name: string) => string | undefined>()
+  private readonly backendAuthorizers = new Map<string, (trigger: Trigger, signal: AbortSignal) => Promise<void>>()
   private readonly release: () => void
   private readonly deployment: Deployment
   private readonly toolsHost: MainToolsHost & ExecutorToolsHost
   private started?: Promise<void>
   private stopping?: Promise<void>
   private closing = false
+  private connected = false
   private quiet = 0
   readonly sessions: MainToolsHost['sessions'] & Pick<ResourceHost, 'promptVersion' | 'mayRead'> & { relay(id: string, text: string): void }
   constructor(readonly options: CodexHostOptions) {
@@ -93,6 +98,7 @@ export class CodexHost implements SourceHost {
     try {
       const host = this
       this.store = opened = new Store(join(options.stateDir, 'orchestrator.sqlite'), error => options.log?.(String(error)))
+      this.executor = new RoutedExecutor(this.store, 'codex')
       const mode = this.store.get<string>('runtime:kind')
       if (mode && mode !== 'codex') throw new Error('State belongs to another runtime; use the explicit migration procedure')
       const settings = this.store.settings()
@@ -116,6 +122,7 @@ export class CodexHost implements SourceHost {
       this.masterId = this.store.get(KV.runtime.masterId) ?? `orchestrator-${key(options.stateDir)}`; this.store.set(KV.runtime.masterId, this.masterId)
       this.connection = options.connection ?? new CodexRpc({ ...options.process, cwd: options.workspace })
       this.connection.on('disconnect', error => {
+        this.connected = false
         if (this.closing) return
         this.runtimeHealth.set({ state: 'error', detail: 'Codex connection lost; pending execution requires reconciliation' })
         this.modelHealth.set({ state: 'error', detail: 'Codex process is disconnected' })
@@ -138,13 +145,13 @@ export class CodexHost implements SourceHost {
           const version = this.prompts.current(), ticketId = ticketOfSession(spec.id), ticket = ticketId ? this.store.tickets.get(ticketId) : undefined
           const revisions = this.store.get(KV.sessions.prompts(spec.id)) ?? []
           if (revisions.at(-1) !== version.revision) this.store.set(KV.sessions.prompts(spec.id), [...revisions, version.revision])
-          return `[Superagent prompt revision ${version.revision}]\n${this.prompts.compose(version.config, spec.role, environment(ticket))}\n${ticket ? mandateInstructions(ticket.mandate, true) : ''}\n${this.sourcePrompts.render()}\n`
+          return `[Superagent prompt revision ${version.revision}]\n${this.prompts.compose(version.config, spec.role, environment(ticket))}\n${ticket ? mandateInstructions(ticket.mandate, true) : this.executor.instructions()}\n${this.sourcePrompts.render()}\n`
             + this.prompts.skills(version.config).map(([name, text]) => `Operational skill ${name}:\n${text}`).join('\n\n')
         }, onEvent: event => {
           if (event.sessionId === this.masterId) {
             if (event.type === 'failed' || event.type === 'unknown') this.modelHealth.set({ state: 'error', detail: event.error ?? 'Main session needs attention' })
             else if (event.type === 'accepted' || event.type === 'completed') this.modelHealth.set({ state: 'ready', detail: 'Main session is connected' })
-          } else this.executor.event(event)
+          } else this.codexExecutor.event(event)
         } })
       this.sessions = {
         relay: (id, text) => this.effects.enqueue('relay', id, { text }),
@@ -161,9 +168,10 @@ export class CodexHost implements SourceHost {
       this.effects.handle('notice', async ({ value, summary }, id) => this.backend.notice(this.masterId, id, JSON.stringify({ notice: summary, value })), { ordered: true })
       const links: LinkHost = { store: this.store, links: new TextCache(200000), commands: this.commands, sources: this.sources, lifetime: this.lifetime }
       const link = (trigger: Trigger) => sourceLink(links, trigger)
-      this.executor = new CodexExecutor({ store: this.store, get engine() { return host.engine }, effects: this.effects, sessions: this.backend,
+      this.codexExecutor = new CodexExecutor({ store: this.store, get engine() { return host.engine }, effects: this.effects, sessions: this.backend,
         stateDir: options.stateDir, lifetime: this.lifetime, paused: () => this.paused(), closing: () => this.closing,
         relay: (id, text) => this.sessions.relay(id, text), sourceLink: link })
+      this.executor.register({ kind: 'codex', executor: this.codexExecutor, available: () => this.connected && !this.closing })
       this.assessor = new MasterAssessor({ get engine() { return host.engine }, commands: this.commands, deployment: this.deployment,
         effects: this.effects, settings: () => this.store.settings(), paused: () => this.paused(), threadContext: trigger => this.sources.threadContext(trigger),
         deliver: (id, text) => this.backend.deliver(this.masterId, id, text), candidateCard: candidate => candidateCard(links, candidate) })
@@ -214,10 +222,30 @@ export class CodexHost implements SourceHost {
     this.sourceTools.set(namespace, factory); return () => { this.sourceTools.delete(namespace) }
   }
   registerToolGuard(guard: (session: RuntimeSession, name: string) => string | undefined): () => void { this.guards.add(guard); return () => { this.guards.delete(guard) } }
+  registerBackendAuthorizer(source: string, check: (trigger: Trigger, signal: AbortSignal) => Promise<void>): () => void {
+    if (this.backendAuthorizers.has(source)) throw new Error('Backend authorizer already registered')
+    this.backendAuthorizers.set(source, check); return () => { this.backendAuthorizers.delete(source) }
+  }
+  private runtimeTools(): Tool[] {
+    return backendTools({ list: () => this.executor.list(), policy: () => this.executor.policy(),
+      update: (revision, patch, requestId) => saveRoutingPolicy(this.store, revision, patch, requestId), trigger: id => this.store.triggers.get(id),
+      authorize: async (trigger, _kind, signal) => {
+        if (this.paused() || !this.sources.scope(trigger).listened) throw new Error('Source authorization is unavailable')
+        const check = this.backendAuthorizers.get(trigger.source)
+        if (!check) throw new Error('Source does not authorize backend configuration')
+        await check(trigger, signal)
+        assertBackendAuthorization(this.store, this.sources, trigger)
+      }, attach: async (kind, _signal, reauthorize) => {
+        await reauthorize()
+        if (kind !== 'codex') throw new Error('This Codex-only host has no DSH connector; use a DSH primary host to connect both native runtimes')
+        if (!this.connected || this.closing) throw new Error('Codex is disconnected; recover the primary host through its supervisor')
+        return { connected: true, backend: kind, available: this.executor.list() }
+      } })
+  }
   private tools(session: RuntimeSession): Tool[] {
     const ticketId = ticketOfSession(session.id), ticket = ticketId ? this.store.tickets.get(ticketId) : undefined
     if (ticketId && !ticket) throw new Error('Unknown task session')
-    const tools = ticket ? executorTools(this.toolsHost, ticket) : mainTools(this.toolsHost, session)
+    const tools = ticket ? executorTools(this.toolsHost, ticket) : [...mainTools(this.toolsHost, session), ...this.runtimeTools()]
     for (const [namespace, factory] of this.sourceTools) for (const tool of factory(session, ticket)) {
       if (!tool.name.startsWith(`${namespace}_`)) throw new Error('Source tool is outside its namespace')
       tools.push(tool)
@@ -267,6 +295,7 @@ export class CodexHost implements SourceHost {
     try {
       if (this.connection instanceof CodexRpc) await this.connection.start()
       await this.backend.ensure({ id: this.masterId, cwd: this.options.workspace, role: 'orchestrator', model: this.store.settings().eval.model?.model })
+      this.connected = true
       await this.executor.resume(); this.backend.replayEvents()
       this.passes.start(); this.effects.start(); this.runtimeHealth.set({ state: 'ready', detail: 'Codex task runtime is ready' }); this.resolveReady()
     } catch (error) { this.rejectReady(error); await this.stop(); throw error }

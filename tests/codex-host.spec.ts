@@ -77,6 +77,7 @@ it('marks a disconnected native process unhealthy and exposes failure to the enc
   expect(await h.host.failure).toBe(failure)
   expect(h.host.health.runtime?.state).toBe('error')
   expect(h.host.health.models?.state).toBe('error')
+  expect(h.host.executor.list()).toEqual([{ kind: 'codex', available: false, configured: true }])
 })
 it('continues delivery of a native image without treating generation as task completion or regenerating it', async () => {
   const h = await harness(); h.host.receive(h.message('image-task'))

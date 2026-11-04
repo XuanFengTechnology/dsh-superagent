@@ -11,7 +11,7 @@ type InputState = 'queued' | 'submitting' | 'accepted' | 'unknown' | 'done' | 'c
 interface Input { id: string; text: string; fingerprint: string; state: InputState; turnId?: string; error?: string; notices?: Record<string, string> }
 interface Notice { text: string; version: string; applied?: string }
 interface SavedSession extends SessionSpec { threadId?: string; inputs: Input[]; creationUnknown?: boolean; toolSchema?: string }
-interface NativeTurn { id: string; status: string; items?: { type: string; id?: string; text?: string; status?: string; result?: string; content?: { type: string; text?: string }[] }[]; error?: { message?: string } }
+export interface NativeTurn { id: string; status: string; items?: { type: string; id?: string; text?: string; status?: string; result?: string; content?: { type: string; text?: string }[] }[]; error?: { message?: string } }
 interface ToolReceipt { fingerprint: string; state: 'running' | 'done'; result?: ToolResult }
 interface ToolResult { success: boolean; contentItems: ({ type: 'inputText'; text: string } | { type: 'inputImage'; imageUrl: string })[] }
 const digest = (value: string) => createHash('sha256').update(value).digest('hex')

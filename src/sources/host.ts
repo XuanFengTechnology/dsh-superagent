@@ -31,6 +31,9 @@ export interface SourceHost {
   registerSessionTools?(namespace: string, factory: SourceSessionTools): () => void
   /** Runtime-neutral Source tools. Legacy DSH factories remain supported separately. */
   registerRuntimeTools?(namespace: string, factory: RuntimeSourceTools): () => void
+  /** Current Source authorization for a fresh request to connect an already-installed local backend. */
+  registerBackendAuthorizer?(source: string, check: (trigger: Trigger, signal: AbortSignal) => Promise<void>): () => void
+  registerToolGuard?(guard: (session: RuntimeSession, name: string) => string | undefined): () => void
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }
