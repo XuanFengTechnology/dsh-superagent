@@ -2,7 +2,7 @@
   "name": "dsh-superagent",
   "author": "DeepSeek Harness Team <team@dsh.dev>",
   "license": "MIT",
-  "version": "0.1.0-xf.9",
+  "version": "0.1.0-xf.10",
   "private": true,
   "description": "A shared task engine with DSH and Codex runtimes: authorized requests become Tickets executed in persistent sessions, with source identity and business policy supplied by trusted extensions.",
   "type": "module",
@@ -28,6 +28,8 @@
     }
   },
   "files": [
+    "scripts/remote-codex-host.mjs",
+    "docs/016-remote-codex.md",
     "lib",
     "cordis.patch.yml",
     "locale/*.json",

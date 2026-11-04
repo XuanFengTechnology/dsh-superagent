@@ -1,7 +1,7 @@
 /** Optional Codex workers share their owning host's Engine, state, Sources and outbox. */
 import { CodexSessions } from './codex-sessions.ts'
 import { CodexExecutor, type CodexExecutorHost } from './codex-executor.ts'
-import { connectLocalCodex, type LocalCodexConfig } from './local-codex.ts'
+import { connectCodex, type BackendCodexConfig } from './remote-codex.ts'
 import type { RuntimeSession, SessionSpec } from './ports.ts'
 import type { Tool } from '../app/tools/tool.ts'
 import { z } from 'zod'
@@ -23,11 +23,11 @@ export interface CodexWorkerHost extends Omit<CodexExecutorHost, 'sessions' | 'm
 export class CodexWorkerBackend {
   readonly executor: CodexExecutor
   private sessions?: CodexSessions
-  private config?: LocalCodexConfig
+  private config?: BackendCodexConfig
   private connecting?: Promise<void>
   private online = false
   constructor(private readonly host: CodexWorkerHost,
-    private readonly connect: typeof connectLocalCodex = connectLocalCodex) {
+    private readonly connect: typeof connectCodex = connectCodex) {
     const backend = this
     this.executor = new CodexExecutor({ ...host, get engine() { return host.engine },
       get sessions() { if (!backend.sessions) throw new Error('Codex is not connected'); return backend.sessions },
@@ -48,13 +48,13 @@ export class CodexWorkerBackend {
   private async open(signal?: AbortSignal, reauthorize?: () => Promise<void>): Promise<void> {
     if (this.host.closing()) throw new Error('Host is stopping')
     if (this.sessions) await this.sessions.stop()
-    const { rpc, config } = await this.connect(this.host.stateDir, this.host.store.get<LocalCodexConfig>('runtime:backends:codex'), signal)
+    const { rpc, config, remote } = await this.connect(this.host.stateDir, this.host.store.get<BackendCodexConfig>('runtime:backends:codex'), signal)
     try {
       await reauthorize?.()
       signal?.throwIfAborted(); if (this.host.closing()) throw new Error('Host stopped during backend connection')
       this.config = config
       const workerOptions = CodexWorkerOptions.parse(this.host.store.get('runtime:codex:worker-options') ?? {})
-      this.sessions = new CodexSessions({ store: this.host.store, connection: rpc, ...workerOptions,
+      this.sessions = new CodexSessions({ store: this.host.store, connection: rpc, ...workerOptions, remote,
         prompt: spec => this.host.prompt(spec), tools: session => this.host.tools(session),
         authorize: (sessionId, requestId) => {
           if (this.host.closing() || this.host.paused()) throw new Error('Host paused or stopping')

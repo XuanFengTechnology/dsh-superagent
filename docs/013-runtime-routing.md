@@ -41,8 +41,9 @@ DSH-hosted Codex workers receive portable Source tools and guards, including aut
 | DSH primary only | DSH executes all supported categories |
 | Codex standalone only | Codex executes all supported categories |
 | DSH primary plus local Codex | Editable category routes and explicit per-task choice |
+| DSH primary plus operator-provisioned SSH Codex (xf.10) | Same routing and journals; native execution on the destination, task-scoped file transfers |
 
-Automatic connection in this version is **DSH primary → installed local Codex**. The Codex-only entry has no DSH process connector and reports that limitation; do not describe it as a supported reverse migration. The router separates execution ownership so another connector can be added without copying admission/delivery logic.
+Automatic discovery is **DSH primary → installed local Codex**. From xf.10 an operator may provision a pinned SSH endpoint; existing attach/recovery reuses that verified selection, while chat cannot pick arbitrary remote hosts or keys. See `docs/016-remote-codex.md`. The Codex-only entry has no DSH process connector and reports that limitation; do not describe it as a supported reverse migration.
 
 A text probe establishes session connectivity, not image generation, image input or FreeCAD installation. Those depend on the selected account and installed tools. Optional Codex workers use `workspace-write` and leave dynamic-tool image input disabled; native image outputs use the verified artifact path in 012. Model, workspace, schema and CLI protocol changes require verification/migration. Upgrading an existing xf.6 Codex main changes its tool schema and is rejected until explicitly migrated, retaining the old history and outstanding work. Changing routing policy alone does not change schemas.
 

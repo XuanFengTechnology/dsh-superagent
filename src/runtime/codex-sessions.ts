@@ -6,6 +6,7 @@ import type { CodexConnection, RpcMessage } from './codex-rpc.ts'
 import type { RuntimeEvent, RuntimeSession, RuntimeStore, SessionRuntime, SessionSpec } from './ports.ts'
 import type { RuntimeArtifact } from './ports.ts'
 import { nativeImageArtifact } from './codex-artifacts.ts'
+import type { RemoteWorkspaces } from './remote-codex.ts'
 
 type InputState = 'queued' | 'submitting' | 'accepted' | 'unknown' | 'done' | 'cancelled'
 interface Input { id: string; text: string; fingerprint: string; state: InputState; turnId?: string; error?: string; notices?: Record<string, string> }
@@ -31,6 +32,7 @@ export interface CodexSessionOptions {
   approvalPolicy?: 'never' | 'on-request' | 'untrusted' | 'on-failure'
   imageInput?: boolean
   config?: Record<string, unknown>
+  remote?: RemoteWorkspaces
 }
 /** Owns persisted thread mappings, serial inputs, tool receipts and recovery evidence. */
 export class CodexSessions implements SessionRuntime {
@@ -64,7 +66,7 @@ export class CodexSessions implements SessionRuntime {
   }
   private save(saved: SavedSession): void { this.options.store.set(PREFIX + saved.id, saved); this.loaded.set(saved.id, saved) }
   private actor(id: string): RuntimeSession {
-    return { id, runtime: 'codex', image: async ({ data, mediaType }) => {
+    return { id, runtime: 'codex', ...(this.options.remote ? { files: this.options.remote.files(this.read(id)) } : {}), image: async ({ data, mediaType }) => {
       if (!this.options.imageInput) throw new Error('Image input has not been enabled and verified for this Codex model')
       if (!/^image\/(png|jpeg|webp|gif)$/.test(mediaType) || data.length > 20 * 1024 * 1024) throw new Error('Unsupported image type or image exceeds 20 MiB')
       return { imageUrl: `data:${mediaType};base64,${Buffer.from(data).toString('base64')}` }
@@ -107,9 +109,10 @@ export class CodexSessions implements SessionRuntime {
     if (!saved) { saved = { ...spec, inputs: [] }; this.save(saved) }
     const definitions = this.toolDefinitions(spec.id), toolSchema = digest(JSON.stringify(definitions))
     if (saved.toolSchema && saved.toolSchema !== toolSchema) throw new Error('Persistent tool schema changed; migrate the native thread explicitly')
-    const params = { cwd: spec.cwd, model: spec.model, approvalPolicy: this.options.approvalPolicy ?? 'never',
+    const remoteCwd = await this.options.remote?.cwd(spec)
+    const params = { cwd: remoteCwd ?? spec.cwd, model: spec.model, approvalPolicy: this.options.approvalPolicy ?? 'never',
       sandbox: spec.role === 'orchestrator' ? 'read-only' : this.options.sandbox,
-      developerInstructions: this.options.prompt(spec), config: { ...this.options.config, 'features.multi_agent': false,
+      developerInstructions: this.options.prompt(spec) + (this.options.remote?.instructions(spec) ?? ''), config: { ...this.options.config, 'features.multi_agent': false,
         ...(spec.role === 'orchestrator' ? { 'features.shell_tool': false, 'features.image_generation': false, 'features.apps': false, web_search: 'disabled' } : {}) } }
     if (!saved.threadId) {
       if (saved.creationUnknown) throw new Error('Thread creation response was lost; reconcile the orphan before creating another')
@@ -187,7 +190,7 @@ export class CodexSessions implements SessionRuntime {
     // The pinned protocol accepts current trusted instructions on every turn. A new
     // thread has no rollout until its first turn, so it cannot be resumed just to update them.
     const notices = this.options.store.get<Record<string, Notice>>(`runtime:codex:notices:${id}`) ?? {}
-    const instructions = this.options.prompt(saved) + (saved.role === 'worker' ? '\nAfter native image generation, runtime_native_artifacts provides verified output paths inside this task workspace. Read these before reporting or sending. Do not copy from the native cache or regenerate an already produced image.' : '')
+    const instructions = this.options.prompt(saved) + (this.options.remote?.instructions(saved) ?? '') + (saved.role === 'worker' ? '\nAfter native image generation, runtime_native_artifacts provides verified output paths inside this task workspace. Read these before reporting or sending. Do not copy from the native cache or regenerate an already produced image.' : '')
       + Object.values(notices).map(notice => `\nRuntime context update:\n${notice.text}`).join('')
     this.authorizers.get(key)?.()
     if (this.stopped) throw new Error('Runtime stopped before input submission')

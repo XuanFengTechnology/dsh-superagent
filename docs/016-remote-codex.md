@@ -1,0 +1,19 @@
+# Operator-provisioned SSH Codex backend
+
+Core xf.10 adds a remote connector to the existing DSH-primary router. The Source, employee identity, task journal, authorization, acknowledgements and outbox remain on the primary host. Only the Codex native process, worker files and native thread history execute on the destination. Local backends remain unchanged. This does not attach to an operator's desktop chat.
+
+The operator installs the pinned Codex binary and `scripts/remote-codex-host.mjs` on the destination with an endpoint config: `endpointId`, private `root`, absolute `executable`, verified `version`, optional process `env`. Credentials remain with Codex on that host. A dedicated SSH key should have `restrict,command="NODE HELPER CONFIG"` in authorized_keys. Pin the destination host key through an already authenticated channel. The helper accepts only the `superagent-codex` original command, a bounded subset of Codex RPC, and verified task-file transfers. It keeps an exclusive endpoint connection and an owned-thread registry; its credentials/configuration are never part of the task workspace. This is application/process separation, not OS-user isolation.
+
+At a stopped, backed-up boundary, save the following non-secret selection in `runtime:backends:codex`:
+
+```json
+{"transport":"ssh","host":"configured-ssh-alias","executable":"/usr/bin/ssh","identityFile":"/absolute/dedicated/key","knownHostsFile":"/absolute/pinned/known_hosts","endpointId":"provisioned-endpoint","model":"verified-model","version":"codex-cli 0.166.0"}
+```
+
+No chat tool can choose arbitrary SSH commands, hosts, keys or install a remote endpoint. Existing attach can reconnect the operator-configured selection after current Source authorization. The connector requires strict host-key checks, disables agent forwarding/multiplexing, checks endpoint identity/version and completes a no-tool model probe before marking it connected. No new network listening port is needed. Maintain destination login and model access independently.
+
+Each worker has a stable remote directory derived from its persistent session ID. The local ticket retains its original local directory and journal; native start/resume uses the remote directory. With Source adapter 0.2.12, authenticated attachment reads transfer originals (and native-viewer previews) before returning their remote paths. Remote deliverables transfer into the local owning task's `remote-artifacts` directory before the existing immutable delivery journal/send path. Native image bytes already imported by the runtime remain local and can be sent directly. Transfers are bounded to 100 MiB, chunked, SHA-256 checked, and not included as base64 in model context. Cross-task paths, private paths, symlink escapes and changed-file transfers fail closed. Source authorization is rechecked around transfer and before sending.
+
+Readiness failures leave ordinary DSH intake running. Existing task/backend ownership and conservative unknown-outcome recovery remain unchanged: never change backend or regenerate an output after an uncertain network result. Endpoint reconnect reuses native threads and owned-thread registry; process restart cannot continue a half-executed external tool. Capability verification for native image generation, image viewing and CAD tools is per destination; a READY text response proves none of those. Generic application state/configuration updates still require operator authorization.
+
+Validation: `pnpm typecheck`, targeted `remote-codex`, `codex-sessions`, `runtime`, `agent-participants` tests, built extension smoke, Source attachment/communication tests, and real two-host dynamic-tool/file/restart checks. The symlink regression runs on macOS/Linux (Windows without symlink privilege skips it). Public release, other employees and real customer-message acceptance are separate deployment actions.

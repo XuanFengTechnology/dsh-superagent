@@ -27,6 +27,8 @@ The verified protocol builds are **codex-cli 0.166.0-alpha.5.1** (Windows) and *
 
 ## Business behavior
 
+The xf.10 remote connector additionally verified the notarized macOS ChatGPT-bundled **0.166.0-alpha.6** on Linda: real native shell/dynamic-tool execution, binary transfers, persistent thread recall after SSH/app-server restart, usage reporting and native image generation/import. This does not change already pinned versions on other hosts. Treat signature acceptance as a destination-specific prerequisite; do not replace a rejected Developer ID signature with ad-hoc signing to get an old binary running.
+
 - Engine, Store, Effects, Outbox, MasterAssessor, routing/acknowledgement/report/reply tools, source authorization and prompt composition are shared with DSH. The adapters translate runtime facts, not the business state machine.
 - One persistent main thread and one persistent worker thread per ticket. A busy worker does not occupy main-thread execution or Source receipt. A received input is durable before its receipt cursor advances. Acknowledgement and results use the existing outbox; a native completed turn alone never completes a ticket.
 - Every input receives current trusted instructions and Source identity. Context notices are saved without waking the main thread, then added to its next turn; `context_delivery` stays `pending` until native acceptance confirms that update.

@@ -7,7 +7,7 @@ import { FakeCodex } from './fixtures/codex.ts'
 
 it('accepts verified desktop and stable CLI builds while rejecting unverified protocols', () => {
   for (const version of VERIFIED_CODEX_VERSIONS) expect(() => requireCodexVersion(version)).not.toThrow()
-  for (const version of ['codex-cli 0.165.0-alpha.1.2', 'codex-cli 0.166.1', 'codex-cli 0.166.0-alpha.6', ''])
+  for (const version of ['codex-cli 0.165.0-alpha.1.2', 'codex-cli 0.166.1', 'codex-cli 0.166.0-alpha.7', ''])
     expect(() => requireCodexVersion(version)).toThrow('has not been verified')
 })
 

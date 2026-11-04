@@ -4,9 +4,15 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 export type SourceAgent = Agent | RuntimeSession
 
 export interface RuntimeImage { data: Uint8Array; mediaType: string; name?: string }
+/** Trusted Source tools call these only after authorizing the original attachment/task. */
+export interface RuntimeFiles {
+  upload(path: string, signal?: AbortSignal): Promise<string>
+  download(path: string, signal?: AbortSignal): Promise<string>
+}
 export interface RuntimeSession {
   id: string
   runtime: 'codex' | 'dsh'
+  files?: RuntimeFiles
   /** Returns a model-visible image result; it must not claim to have inspected the image. */
   image(input: RuntimeImage): Promise<{ imageUrl: string } | { native: unknown }>
 }

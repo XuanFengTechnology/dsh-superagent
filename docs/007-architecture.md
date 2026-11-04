@@ -298,6 +298,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/runtime/codex-artifacts.ts` | Verified native image import into the owning task workspace with immutable content checks |
 | `src/runtime/routing.ts`, `backend-tools.ts` | Versioned editable task-category routes, pinned execution ownership, idempotent policy changes and Source-authorized management tools |
 | `src/runtime/local-codex.ts`, `codex-worker-backend.ts` | Installed native Codex discovery/probe, durable optional worker backend and recovery alongside a DSH primary |
+| `src/runtime/remote-codex.ts` | Operator-provisioned SSH Codex connector, endpoint verification and task-scoped file transfer |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveDeployment` and `resolveFeishuBot` read the repository and the accounts from the Source settings, each CLI run as Executor shells run it; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
 | `src/policy.ts` | The Policy: the settings schemas by block, the Policy version, the gate and Mandate revalidation |
@@ -437,6 +438,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/runtime-routing.spec.ts`, `local-codex.spec.ts` | Single/mixed backend routing, policy persistence and pinning, authorization, shared concurrency, probe cancellation and opt-in installed Codex verification |
+| `tests/remote-codex.spec.ts` | Remote task workspace mapping, binary transfer integrity, path restrictions and persistent thread reuse |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |

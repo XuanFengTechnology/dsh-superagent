@@ -1,6 +1,6 @@
 # 006 Deployment
 
-For an existing routed installation, start with [the upgrade handoff](015-upgrade-handoff.md) to preserve identity, sessions, routing and in-flight work.
+For an existing routed installation, start with the upgrade handoff (`docs/015-upgrade-handoff.md`) to preserve identity, sessions, routing and in-flight work.
 
 Use this guide to install, configure and operate dsh-superagent. It covers accounts, startup checks, upgrades and troubleshooting, building on [001 Domain model](001-domain.md) through [005 Panel](005-panel.md).
 

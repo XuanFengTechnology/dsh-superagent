@@ -8,7 +8,7 @@ import { CodexRpc, type CodexConnection } from './codex-rpc.ts'
 
 export interface LocalCodexConfig { executable: string; model: string; version: string }
 /** Exact builds exercised with dynamic tools, concurrent threads and persistent resume. */
-export const VERIFIED_CODEX_VERSIONS = ['codex-cli 0.166.0-alpha.5.1', 'codex-cli 0.166.0'] as const
+export const VERIFIED_CODEX_VERSIONS = ['codex-cli 0.166.0-alpha.5.1', 'codex-cli 0.166.0', 'codex-cli 0.166.0-alpha.6'] as const
 export function requireCodexVersion(version: string): void {
   if (!VERIFIED_CODEX_VERSIONS.some(known => known === version)) throw new Error('Installed Codex protocol version has not been verified by this runtime')
 }
