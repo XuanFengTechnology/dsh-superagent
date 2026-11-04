@@ -36,6 +36,10 @@ DSH-hosted Codex workers receive portable Source tools and guards, including aut
 
 ## Supported combinations and limits
 
+From xf.12 an operator can add `"fallbacks":{"codex":"dsh"}` to `runtime:routing-policy` at a backed-up deployment boundary. Category updates preserve this field. If the preferred backend is disconnected or unavailable, a new unbound task can use the configured, ready fallback; its execution records both `backend` and `fallbackFrom`. An explicit preference can use the authorized fallback, but an exclusive backend requirement waits. No configured fallback retains previous refusal behavior. Existing bindings (including pending, running, failed or unknown work) never move between engines, and a fallback task stays on its selected backend after the preferred backend recovers. Fallback is one hop and does not certify tool capabilities.
+
+For a configured Codex fallback, a failed native turn opens the unavailable state for future tasks; the failing task retains its failure and original backend. Transport loss or startup failure also makes fallback eligible. Recovery retries the existing pinned connector after 60/120/240 seconds, capped at 300 seconds, and requires its real readiness probe to succeed. Healthy connections incur no periodic model probes. Before replacing a live connection after a failed turn, other running tasks drain; disconnected sessions reconcile their existing native histories. Shutdown cancels retries. There is no automatic cross-backend replay of already submitted work, and a connection failure first discovered after assignment must be reconciled on that assigned backend.
+
 | Deployment | Behavior |
 | --- | --- |
 | DSH primary only | DSH executes all supported categories |

@@ -5,7 +5,7 @@ import type { Store } from '../app/store.ts'
 export type BackendKind = 'dsh' | 'codex'
 export type WorkKind = 'standard' | 'deep' | 'image' | 'cad' | 'complex'
 export interface RoutingHint { backend?: BackendKind; workKind?: WorkKind }
-export interface RoutingPolicy { revision: number; routes: Record<WorkKind, BackendKind> }
+export interface RoutingPolicy { revision: number; routes: Record<WorkKind, BackendKind>; fallbacks?: Partial<Record<BackendKind, BackendKind>> }
 export const DEFAULT_ROUTES: RoutingPolicy['routes'] = { standard: 'dsh', deep: 'codex', image: 'codex', cad: 'codex', complex: 'codex' }
 const POLICY_KEY = 'runtime:routing-policy'
 /** Reads validated operator policy; defaults are a starting configuration, not routing code. */
@@ -25,7 +25,7 @@ export function saveRoutingPolicy(store: Pick<Store, 'get' | 'set' | 'atomic'>, 
     const current = routingPolicy(store)
     if (baseRevision !== current.revision) throw new Error('Routing policy changed; read it again before updating')
     if (!Object.keys(patch).length || Object.entries(patch).some(([kind, backend]) => !(kind in DEFAULT_ROUTES) || !['dsh', 'codex'].includes(backend!))) throw new Error('Invalid routing policy')
-    const next = { revision: current.revision + 1, routes: { ...current.routes, ...patch } }
+    const next = { ...current, revision: current.revision + 1, routes: { ...current.routes, ...patch } }
     store.set(POLICY_KEY, next)
     if (receiptKey) store.set(receiptKey, { fingerprint, result: next })
     return next
@@ -57,7 +57,7 @@ export function requestedWork(text: string): WorkKind {
   if (/(?:深度(?:分析|研究|思考|对话)|深入(?:分析|研究|推理)|复杂(?:任务|问题|设计)|\bdeep (?:research|analysis|reasoning)\b)/i.test(request)) return 'deep'
   return 'standard'
 }
-export const ROUTING_POLICY = `Act as one employee; keep backend names internal unless relevant to an explicit request. Set work_kind using the editable current routes below, not assumed permanent model capabilities. Honor explicit backend choices; never claim unavailable execution. One configured backend handles all supported work. Answer chat here only when primary matches standard or is the sole backend; otherwise route it as standard work. Keep existing tasks/follow-ups pinned; never replay running/unknown work to switch engines. Acknowledge promptly, deliver verified results via shared replies/attachments. Only explicit authorized requests permit runtime_backend_attach or runtime_routing_update (read current revision first). Verify connections; do not install packages, acquire credentials, expand permissions, restart the supervisor or alter identity/role/source authority.`
+export const ROUTING_POLICY = `Act as one employee; keep backend names internal unless relevant to an explicit request. Set work_kind using the editable current routes below, not assumed permanent model capabilities. Honor explicit backend choices; never claim unavailable execution. Only an operator-configured fallback may replace an unavailable preferred backend for a NEW unbound task, including an explicit preference; a task requiring exclusively one backend must wait for it. Fallback does not guarantee image/CAD capability: verify available tools and report real limitations. One configured backend handles all supported work. Answer chat here only when primary matches standard or is the sole backend; otherwise route it as standard work (the router applies configured fallback). Keep existing tasks/follow-ups pinned; never replay running/unknown work to switch engines. Acknowledge promptly, deliver verified results via shared replies/attachments. Only explicit authorized requests permit runtime_backend_attach or runtime_routing_update (read current revision first). Verify connections; do not install packages, acquire credentials, expand permissions, restart the supervisor or alter identity/role/source authority.`
 
 /** Persists a task's selected backend and delegates its lifecycle without copying business rules. */
 export class RoutedExecutor implements Executor {
@@ -79,13 +79,19 @@ export class RoutedExecutor implements Executor {
     const inferred = requestedWork(origin?.text ?? '')
     const workKind = ticket.execution?.workKind ?? outcome.workKind ?? inferred
     const kinds = [...this.backends.values()].filter(backend => backend.configured?.() ?? true).map(backend => backend.kind)
-    // Availability failures never silently select a different engine for an explicit or pinned request.
+    // Operator-authorized fallback is only considered before any execution binding exists.
     const pinned = ticket.execution && (ticket.execution.backend ?? this.primary)
-    const selected = pinned ?? choice ?? (kinds.length === 1 ? kinds[0]! : this.policy().routes[workKind])
-    const backend = this.backends.get(selected)
-    if (!backend?.available()) throw new Error(`Requested backend ${selected} is not connected/ready; connect or recover it before accepting this task`)
+    let selected = pinned ?? choice ?? (kinds.length === 1 ? kinds[0]! : this.policy().routes[workKind])
+    let backend = this.backends.get(selected)
+    let fallbackFrom = ticket.execution?.fallbackFrom
+    const exclusive = choice && /(?:只能|仅(?:限)?|只允许|必须|不得.{0,12}(?:换|切换)|only|exclusively|must)/i.test(directRequest(origin?.text ?? ''))
+    if (!pinned && !exclusive && (!backend?.available() || !(backend.configured?.() ?? true))) {
+      const fallback = this.policy().fallbacks?.[selected], candidate = fallback && this.backends.get(fallback)
+      if (candidate && candidate.available() && (candidate.configured?.() ?? true)) { fallbackFrom = selected; selected = candidate.kind; backend = candidate }
+    }
+    if (!backend?.available() || !(backend.configured?.() ?? true)) throw new Error(`Requested backend ${selected} is not connected/ready; connect or recover it before accepting this task`)
     const prepared = backend.executor.prepare(ticket, outcome)
-    return { ...prepared, execution: { ...prepared.execution!, backend: selected, workKind } }
+    return { ...prepared, execution: { ...prepared.execution!, backend: selected, workKind, ...(fallbackFrom ? { fallbackFrom } : {}) } }
   }
   private target(ticket: Ticket): RoutedBackend {
     const backend = this.backends.get(ticket.execution?.backend ?? this.primary)

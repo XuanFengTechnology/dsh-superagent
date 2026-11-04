@@ -416,6 +416,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/standalone.spec.ts` | Native absolute paths and standalone source deployment without GitHub |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/codex-sessions.spec.ts`, `codex-host.spec.ts`, `codex-live.spec.ts` | Persistent Codex session reuse, lost-response reconciliation, tool deduplication, authorization checks, shared routing/report/outbox lifecycle and opt-in native protocol verification |
+| `tests/codex-backend-recovery.spec.ts` | Configured fallback recovery, capped retry delay, startup failure, native failure circuit, active-task drain and shutdown cancellation |
 | `tests/agent-participants.spec.ts` | Authenticated agent direct/group admission, real identity, acknowledgements, replies, follow-ups, attention, resume, stop, scope and notification-bot separation |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |

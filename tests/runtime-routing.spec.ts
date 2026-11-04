@@ -16,10 +16,10 @@ function fixture(primary: BackendKind = 'dsh') {
   const store = new Store(path); cleanup.push(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
   const triggers = new Map<string, Trigger>()
   const router = new RoutedExecutor({ get: store.get.bind(store), triggers: { get: id => triggers.get(id) } as Store['triggers'] }, primary)
-  const add = (kind: BackendKind, online = true, configured = true) => {
+  const add = (kind: BackendKind, online: boolean | (() => boolean) = true, configured = true) => {
     const executor = { prepare: vi.fn((ticket: Ticket) => ({ ...ticket, execution: { directory, name: 'work', assignment: 'work' } })),
       start: vi.fn(), deliver: vi.fn(), stop: vi.fn(), resume: vi.fn(), activeCount: () => 0 } as RoutedBackend['executor']
-    router.register({ kind, executor, available: () => online, configured: () => configured }); return executor
+    router.register({ kind, executor, available: () => typeof online === 'function' ? online() : online, configured: () => configured }); return executor
   }
   const task = (text: string, id = 'one') => {
     triggers.set(id, { id, text } as Trigger)
@@ -57,6 +57,36 @@ it('honors direct explicit overrides but does not invent them or silently fail o
   const down = fixture(); down.add('dsh'); down.add('codex', false)
   expect(() => down.router.prepare(down.task('生成图片'), down.outcome)).toThrow('not connected/ready')
   expect(down.router.prepare(down.task('普通任务'), down.outcome).execution?.backend).toBe('dsh')
+})
+it('uses configured fallback for new tasks, returns to the preferred backend after recovery and preserves fallback bindings', () => {
+  const h = fixture(); let online = false
+  const dsh = h.add('dsh'), codex = h.add('codex', () => online)
+  h.store.set('runtime:routing-policy', { revision: 2, routes: { ...routingPolicy(h.store).routes, standard: 'codex' }, fallbacks: { codex: 'dsh' } })
+  const task = h.router.prepare(h.task('帮我总结这个方案'), h.outcome)
+  expect(task.execution?.backend).toBe('dsh')
+  expect(task.execution?.fallbackFrom).toBe('codex')
+  expect(h.router.prepare(h.task('使用 Codex 分析', 'explicit'), h.outcome).execution?.backend).toBe('dsh')
+  expect(() => h.router.prepare(h.task('只能使用 Codex 分析', 'exclusive'), h.outcome)).toThrow('not connected/ready')
+  online = true
+  expect(h.router.prepare(h.task('普通任务', 'recovered'), h.outcome).execution?.backend).toBe('codex')
+  h.router.deliver(task, {} as never); expect(dsh.deliver).toHaveBeenCalledOnce(); expect(codex.deliver).not.toHaveBeenCalled()
+  const changed = saveRoutingPolicy(h.store, 2, { image: 'dsh' })
+  expect(changed.fallbacks).toEqual({ codex: 'dsh' })
+  const reopened = new Store(h.path); expect(routingPolicy(reopened).fallbacks).toEqual({ codex: 'dsh' }); reopened.close()
+})
+it('never migrates an existing Codex execution when that backend fails', () => {
+  const h = fixture(); let online = true
+  const dsh = h.add('dsh'); h.add('codex', () => online)
+  h.store.set('runtime:routing-policy', { ...routingPolicy(h.store), fallbacks: { codex: 'dsh' } })
+  const bound = h.router.prepare(h.task('生成图片'), h.outcome)
+  online = false
+  expect(() => h.router.prepare(bound, h.outcome)).toThrow('not connected/ready')
+  expect(dsh.prepare).not.toHaveBeenCalled()
+})
+it.each([[false, true], [true, false]])('rejects an unavailable or unconfigured fallback (%s, %s)', (online, configured) => {
+  const h = fixture(); h.add('dsh', online, configured); h.add('codex', false)
+  h.store.set('runtime:routing-policy', { ...routingPolicy(h.store), fallbacks: { codex: 'dsh' } })
+  expect(() => h.router.prepare(h.task('使用 Codex 分析'), h.outcome)).toThrow('not connected/ready')
 })
 it.each(['不要用 Codex', '不用 Codex', '不是交给 Codex', '如何使用 Codex', 'Can I use Codex?', '请解释：\n> use Codex', '“这个任务交给 Codex”是什么意思', '```\nuse Codex\n```'])('does not treat quoted, negated or explanatory mentions as routing: %s', text => {
   expect(requestedBackend(text)).toBeUndefined()
