@@ -2,8 +2,14 @@ import { expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, isAbsolute } from 'node:path'
-import { connectLocalCodex, discoverCodex, probeCodex } from '../src/runtime/local-codex.ts'
+import { connectLocalCodex, discoverCodex, probeCodex, requireCodexVersion, VERIFIED_CODEX_VERSIONS } from '../src/runtime/local-codex.ts'
 import { FakeCodex } from './fixtures/codex.ts'
+
+it('accepts verified desktop and stable CLI builds while rejecting unverified protocols', () => {
+  for (const version of VERIFIED_CODEX_VERSIONS) expect(() => requireCodexVersion(version)).not.toThrow()
+  for (const version of ['codex-cli 0.165.0-alpha.1.2', 'codex-cli 0.166.1', 'codex-cli 0.166.0-alpha.6', ''])
+    expect(() => requireCodexVersion(version)).toThrow('has not been verified')
+})
 
 it.each(['READY', 'READY.'])('requires a real READY completion before accepting a backend: %s', async reply => {
   const rpc = new FakeCodex(), work = probeCodex(rpc, tmpdir(), 'test-model')
@@ -30,9 +36,10 @@ it('refuses a failed probe and cancels native work when its caller aborts', asyn
 it.skipIf(!process.env.SUPERAGENT_LIVE_LOCAL_CODEX)('discovers and probes the installed native Codex using its existing account', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'superagent-connect-live-'))
   try {
-    expect(isAbsolute(discoverCodex())).toBe(true)
-    const { rpc, config } = await connectLocalCodex(directory, process.env.SUPERAGENT_LIVE_MODEL ? { model: process.env.SUPERAGENT_LIVE_MODEL } : undefined)
-    try { expect(config.version).toBe('codex-cli 0.166.0-alpha.5.1'); expect(config.model).toBeTruthy(); console.log('Verified local Codex:', config.version, config.model) }
+    const executable = discoverCodex(process.env.SUPERAGENT_LIVE_LOCAL_CODEX_PATH)
+    expect(isAbsolute(executable)).toBe(true)
+    const { rpc, config } = await connectLocalCodex(directory, { executable, ...(process.env.SUPERAGENT_LIVE_MODEL ? { model: process.env.SUPERAGENT_LIVE_MODEL } : {}) })
+    try { expect(VERIFIED_CODEX_VERSIONS).toContain(config.version); expect(config.model).toBeTruthy(); console.log('Verified local Codex:', config.version, config.model) }
     finally { await rpc.stop() }
   } finally { rmSync(directory, { recursive: true, force: true }) }
 }, 100000)

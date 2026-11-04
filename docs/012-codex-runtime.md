@@ -23,7 +23,7 @@ await host.start()
 
 Use independent absolute state/workspace paths per employee. Workers use `<stateDir>/work/<ticket-workspace>` by default, or the configured absolute `executor.directory`. The state directory has a process lock and `runtime:kind=codex`; an existing DSH database is rejected rather than silently reinterpreted. Role model, workspace and native tool-schema changes require an explicit migration of affected persistent sessions. Existing DSH setup remains separate.
 
-The tested protocol is **codex-cli 0.166.0-alpha.5.1**, stdio app-server with `experimentalApi=true`. Dynamic tools and per-turn `collaborationMode.settings.developer_instructions` are version-sensitive. Pin the executable and validate its protocol before upgrading. `thread/start`, `thread/resume`, `thread/turns/list`, `turn/start`, `turn/interrupt`, native turn/item events and `item/tool/call` implement the adapter. Follow-ups queue durably instead of relying on steer semantics.
+The verified protocol builds are **codex-cli 0.166.0-alpha.5.1** (Windows) and **0.166.0** (macOS arm64), stdio app-server with `experimentalApi=true`. The macOS stable build passed a real dynamic-tool call, a main-thread reply while its worker was blocked, same-thread recall after restarting app-server, and usage/cache reporting. Other versions remain rejected. Dynamic tools and per-turn `collaborationMode.settings.developer_instructions` are version-sensitive. Pin the executable and validate its protocol before upgrading. `thread/start`, `thread/resume`, `thread/turns/list`, `turn/start`, `turn/interrupt`, native turn/item events and `item/tool/call` implement the adapter. Follow-ups queue durably instead of relying on steer semantics.
 
 ## Business behavior
 

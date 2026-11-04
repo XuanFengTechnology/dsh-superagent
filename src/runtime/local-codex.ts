@@ -7,6 +7,11 @@ import { promisify } from 'node:util'
 import { CodexRpc, type CodexConnection } from './codex-rpc.ts'
 
 export interface LocalCodexConfig { executable: string; model: string; version: string }
+/** Exact builds exercised with dynamic tools, concurrent threads and persistent resume. */
+export const VERIFIED_CODEX_VERSIONS = ['codex-cli 0.166.0-alpha.5.1', 'codex-cli 0.166.0'] as const
+export function requireCodexVersion(version: string): void {
+  if (!VERIFIED_CODEX_VERSIONS.some(known => known === version)) throw new Error('Installed Codex protocol version has not been verified by this runtime')
+}
 export function discoverCodex(preferred?: string): string {
   const name = process.platform === 'win32' ? 'codex.exe' : 'codex'
   const candidates = [preferred, process.env.CODEX_APP_RUNTIME_CLI_PATH,
@@ -21,7 +26,7 @@ export function discoverCodex(preferred?: string): string {
 export async function connectLocalCodex(cwd: string, saved?: Partial<LocalCodexConfig>, signal?: AbortSignal): Promise<{ config: LocalCodexConfig; rpc: CodexConnection }> {
   const executable = discoverCodex(saved?.executable)
   const version = (await promisify(execFile)(executable, ['--version'], { windowsHide: true, timeout: 10000, signal })).stdout.trim()
-  if (version !== 'codex-cli 0.166.0-alpha.5.1') throw new Error('Installed Codex protocol version has not been verified by this runtime')
+  requireCodexVersion(version)
   const rpc = new CodexRpc({ executable, cwd })
   try {
     await rpc.start(); signal?.throwIfAborted()
