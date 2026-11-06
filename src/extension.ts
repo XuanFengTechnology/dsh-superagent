@@ -14,6 +14,8 @@ export const SOURCE_PARTICIPANT_API = 1
 export const SOURCE_TOOLS_API = 1
 /** Portable session image/tool capability; legacy Agent-bound factories remain available. */
 export const SOURCE_RUNTIME_TOOLS_API = 1
+/** Exact historical tool-definition negotiation for resumed Codex sessions. */
+export const SOURCE_TOOL_PROFILES_API = 1
 /** Shared configurable routing and fresh Source authorization for installed backend attachment. */
 export const SOURCE_BACKENDS_API = 1
 export { routingPolicy, saveRoutingPolicy } from './runtime/routing.ts'

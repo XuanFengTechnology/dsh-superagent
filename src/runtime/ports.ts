@@ -12,6 +12,8 @@ export interface RuntimeFiles {
 export interface RuntimeSession {
   id: string
   runtime: 'codex' | 'dsh'
+  /** Requests the previously published Source tool definitions for a resumed thread. */
+  toolProfile?: 'compat-v1'
   files?: RuntimeFiles
   /** Returns a model-visible image result; it must not claim to have inspected the image. */
   image(input: RuntimeImage): Promise<{ imageUrl: string } | { native: unknown }>

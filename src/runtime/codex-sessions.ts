@@ -42,6 +42,7 @@ export interface CodexSessionOptions {
 export class CodexSessions implements SessionRuntime {
   private readonly loaded = new Map<string, SavedSession>()
   private readonly opened = new Set<string>()
+  private readonly toolProfiles = new Map<string, 'current' | 'compat-v1'>()
   private readonly ensuring = new Map<string, Promise<void>>()
   private readonly pumping = new Map<string, Promise<void>>()
   private readonly waiters = new Map<string, { resolve(): void; reject(error: Error): void }[]>()
@@ -69,23 +70,27 @@ export class CodexSessions implements SessionRuntime {
     return saved
   }
   private save(saved: SavedSession): void { this.options.store.set(PREFIX + saved.id, saved); this.loaded.set(saved.id, saved) }
-  private actor(id: string): RuntimeSession {
-    return { id, runtime: 'codex', ...(this.options.remote ? { files: this.options.remote.files(this.read(id)) } : {}), image: async ({ data, mediaType }) => {
+  private compatibilityNotice(id: string): string {
+    return this.toolProfiles.get(id) === 'compat-v1'
+      ? '\nThis resumed thread retains its previous tool definitions. Use only tools actually available in this thread; if a requested capability is absent, explain that it is unavailable here.' : ''
+  }
+  private actor(id: string, profile: 'current' | 'compat-v1'): RuntimeSession {
+    return { id, runtime: 'codex', ...(profile === 'compat-v1' ? { toolProfile: profile } : {}), ...(this.options.remote ? { files: this.options.remote.files(this.read(id)) } : {}), image: async ({ data, mediaType }) => {
       if (!this.options.imageInput) throw new Error('Image input has not been enabled and verified for this Codex model')
       if (!/^image\/(png|jpeg|webp|gif)$/.test(mediaType) || data.length > 20 * 1024 * 1024) throw new Error('Unsupported image type or image exceeds 20 MiB')
       return { imageUrl: `data:${mediaType};base64,${Buffer.from(data).toString('base64')}` }
     } }
   }
-  private toolDefinitions(id: string) {
-    const tools = this.tools(id), names = new Set<string>()
+  private toolDefinitions(id: string, profile: 'current' | 'compat-v1') {
+    const tools = this.tools(id, profile), names = new Set<string>()
     return tools.map(tool => {
       if (names.has(tool.name)) throw new Error('Duplicate runtime tool name')
       names.add(tool.name)
       return { type: 'function', name: tool.name, description: tool.description, inputSchema: z.toJSONSchema(tool.schema), deferLoading: false }
     })
   }
-  private tools(id: string): Tool[] {
-    const tools = this.options.tools(this.actor(id))
+  private tools(id: string, profile = this.toolProfiles.get(id) ?? 'current'): Tool[] {
+    const tools = this.options.tools(this.actor(id, profile))
     if (this.read(id).role === 'worker') tools.push({ name: 'runtime_native_artifacts',
       description: 'Read verified native image outputs already imported into this task workspace. Use these paths for reporting and authorized attachment sending; no shell copy or regeneration is needed.',
       schema: z.object({}), execute: async () => this.options.store.keys(`runtime:codex:artifact:${id}:`).map(key => this.options.store.get(key)) })
@@ -111,12 +116,21 @@ export class CodexSessions implements SessionRuntime {
     if (saved && (saved.cwd !== spec.cwd || saved.role !== spec.role || saved.model !== spec.model)) throw new Error('Persisted session configuration differs; migrate it explicitly')
     if (this.opened.has(spec.id) && saved?.threadId) return
     if (!saved) { saved = { ...spec, inputs: [] }; this.save(saved) }
-    const definitions = this.toolDefinitions(spec.id), toolSchema = digest(JSON.stringify(definitions))
-    if (saved.toolSchema && saved.toolSchema !== toolSchema) throw new Error('Persistent tool schema changed; migrate the native thread explicitly')
+    let profile: 'current' | 'compat-v1' = 'current'
+    let definitions = this.toolDefinitions(spec.id, profile), toolSchema = digest(JSON.stringify(definitions))
+    if (saved.toolSchema && saved.toolSchema !== toolSchema) {
+      const compatible = this.toolDefinitions(spec.id, 'compat-v1')
+      const compatibleSchema = digest(JSON.stringify(compatible))
+      if (saved.toolSchema !== compatibleSchema) throw new Error('Persistent tool schema changed; migrate the native thread explicitly')
+      profile = 'compat-v1'; definitions = compatible; toolSchema = compatibleSchema
+    }
+    // Use the exact selected definition for execution as well as validation.
+    // Never replace the stored fingerprint or infer compatibility from names.
+    this.toolProfiles.set(spec.id, profile)
     const remoteCwd = await this.options.remote?.cwd(spec)
     const params = { cwd: remoteCwd ?? spec.cwd, model: spec.model, approvalPolicy: this.options.approvalPolicy ?? 'never',
       sandbox: spec.role === 'orchestrator' ? 'read-only' : this.options.sandbox,
-      developerInstructions: this.options.prompt(spec) + (this.options.remote?.instructions(spec) ?? ''), config: { ...this.options.config, 'features.multi_agent': false,
+      developerInstructions: this.options.prompt(spec) + (this.options.remote?.instructions(spec) ?? '') + this.compatibilityNotice(spec.id), config: { ...this.options.config, 'features.multi_agent': false,
         ...(spec.role === 'orchestrator' ? { 'features.shell_tool': false, 'features.image_generation': false, 'features.apps': false, web_search: 'disabled' } : {}) } }
     if (!saved.threadId) {
       if (saved.creationUnknown) throw new Error('Thread creation response was lost; reconcile the orphan before creating another')
@@ -194,7 +208,7 @@ export class CodexSessions implements SessionRuntime {
     // The pinned protocol accepts current trusted instructions on every turn. A new
     // thread has no rollout until its first turn, so it cannot be resumed just to update them.
     const notices = this.options.store.get<Record<string, Notice>>(`runtime:codex:notices:${id}`) ?? {}
-    const instructions = this.options.prompt(saved) + (this.options.remote?.instructions(saved) ?? '') + (saved.role === 'worker' ? '\nAfter native image generation, runtime_native_artifacts provides verified output paths inside this task workspace. Read these before reporting or sending. Do not copy from the native cache or regenerate an already produced image.' : '')
+    const instructions = this.options.prompt(saved) + (this.options.remote?.instructions(saved) ?? '') + this.compatibilityNotice(saved.id) + (saved.role === 'worker' ? '\nAfter native image generation, runtime_native_artifacts provides verified output paths inside this task workspace. Read these before reporting or sending. Do not copy from the native cache or regenerate an already produced image.' : '')
       + Object.values(notices).map(notice => `\nRuntime context update:\n${notice.text}`).join('')
     this.authorizers.get(key)?.()
     if (this.stopped) throw new Error('Runtime stopped before input submission')

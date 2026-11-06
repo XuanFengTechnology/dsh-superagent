@@ -8,16 +8,51 @@ import type { RuntimeActivity, RuntimeEvent, RuntimeStore } from '../src/runtime
 import { FakeCodex } from './fixtures/codex.ts'
 const stopping: CodexSessions[] = []
 afterEach(async () => { for (const sessions of stopping.splice(0)) await sessions.stop() })
-function harness(data = new Map<string, unknown>(), rpc = new FakeCodex(), authorize?: CodexSessionOptions['authorize'], reasoningEffort?: CodexSessionOptions['reasoningEffort']) {
+function harness(data = new Map<string, unknown>(), rpc = new FakeCodex(), authorize?: CodexSessionOptions['authorize'], reasoningEffort?: CodexSessionOptions['reasoningEffort'], toolFactory?: CodexSessionOptions['tools']) {
   const store: RuntimeStore = { get: <T>(key: string) => structuredClone(data.get(key)) as T | undefined,
     set: (key, value) => { data.set(key, structuredClone(value)) }, keys: prefix => [...data.keys()].filter(key => key.startsWith(prefix)) }
   const events: RuntimeEvent[] = [], activity: RuntimeActivity[] = [], write = vi.fn(async (args: unknown) => ({ saved: z.object({ value: z.string() }).parse(args).value }))
   const sessions = new CodexSessions({ store, connection: rpc, sandbox: 'workspace-write', prompt: () => 'Keep task scope.',
-    authorize, reasoningEffort, tools: () => [{ name: 'write_once', description: 'Test write', schema: z.object({ value: z.string() }), execute: write }], onEvent: event => { events.push(event) }, onActivity: event => { activity.push(event) } })
+    authorize, reasoningEffort, tools: toolFactory ?? (() => [{ name: 'write_once', description: 'Test write', schema: z.object({ value: z.string() }), execute: write }]), onEvent: event => { events.push(event) }, onActivity: event => { activity.push(event) } })
   stopping.push(sessions)
   const spec = { id: 'worker-a', cwd: process.cwd(), role: 'worker' as const, model: 'test-model' }
   return { sessions, rpc, data, events, activity, write, spec, store }
 }
+it('resumes only an exact compatible toolset while new threads receive the current tools', async () => {
+  const legacy = { name: 'old_tool', description: 'Previously published', schema: z.object({}), execute: vi.fn(async () => 'old') }
+  const added = { name: 'new_tool', description: 'New capability', schema: z.object({}), execute: vi.fn(async () => 'new') }
+  const original = harness(undefined, undefined, undefined, undefined, () => [legacy])
+  await original.sessions.ensure(original.spec); await original.sessions.deliver('worker-a', 'first', 'Original')
+  original.rpc.finish('thread-1', 'turn-1'); await original.sessions.stop()
+  const stored = structuredClone(original.data.get('runtime:codex:session:worker-a')) as { toolSchema: string }
+  const rpc = new FakeCodex(); rpc.threads = original.rpc.threads; rpc.sequence = 1
+  const restored = harness(original.data, rpc, undefined, undefined, actor => actor.toolProfile === 'compat-v1' ? [legacy] : [legacy, added])
+  await restored.sessions.ensure(restored.spec)
+  expect((original.data.get('runtime:codex:session:worker-a') as { toolSchema: string }).toolSchema).toBe(stored.toolSchema)
+  await restored.sessions.deliver('worker-a', 'followup', 'Continue')
+  const followup = rpc.calls.find(call => call.method === 'turn/start')!
+  expect(followup.params.collaborationMode.settings.developer_instructions).toContain('retains its previous tool definitions')
+  rpc.call('thread-1', 'old_tool', {}, 'old-call')
+  rpc.call('thread-1', 'new_tool', {}, 'not-available')
+  await vi.waitFor(() => expect(rpc.replies.get('not-available')?.success).toBe(false))
+  await vi.waitFor(() => expect(rpc.replies.get('old-call')?.success).toBe(true))
+  expect(added.execute).not.toHaveBeenCalled()
+  rpc.finish('thread-1', 'turn-2')
+  await restored.sessions.ensure({ ...restored.spec, id:'worker-new' })
+  const definition = rpc.calls.find(call => call.method === 'thread/start')!.params.dynamicTools
+  expect(definition.map((tool: { name:string }) => tool.name)).toContain('new_tool')
+  await restored.sessions.deliver('worker-new', 'fresh', 'New work')
+  rpc.call('thread-2', 'new_tool', {}, 'new-call')
+  await vi.waitFor(() => expect(rpc.replies.get('new-call')?.success).toBe(true))
+  expect(added.execute).toHaveBeenCalledTimes(1)
+})
+it('fails closed when neither current nor compatibility definitions match a saved thread', async () => {
+  const original = harness(); await original.sessions.ensure(original.spec); await original.sessions.stop()
+  const rpc = new FakeCodex(); rpc.threads = original.rpc.threads
+  const restored = harness(original.data, rpc, undefined, undefined, () => [{ name:'different', description:'Changed', schema:z.object({}), execute:async () => null }])
+  await expect(restored.sessions.ensure(restored.spec)).rejects.toThrow('Persistent tool schema changed')
+  expect(rpc.calls.some(call => call.method === 'thread/resume' || call.method === 'turn/start')).toBe(false)
+})
 it('publishes only public progress for the active native turn without persisting private tool data', async () => {
   const h = harness(); await h.sessions.ensure(h.spec); await h.sessions.deliver('worker-a', 'one', 'PRIVATE_SENTINEL')
   const notify = (method: string, turnId: string, type: string, status?: string) => h.rpc.emit('notification', { method, params: { threadId: 'thread-1', turnId, item: { type, status, output: 'PRIVATE_SENTINEL' } } })
