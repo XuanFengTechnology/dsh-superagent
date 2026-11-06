@@ -53,6 +53,43 @@ it('fails closed when neither current nor compatibility definitions match a save
   await expect(restored.sessions.ensure(restored.spec)).rejects.toThrow('Persistent tool schema changed')
   expect(rpc.calls.some(call => call.method === 'thread/resume' || call.method === 'turn/start')).toBe(false)
 })
+it('refuses to resume a thread without a saved tool fingerprint', async () => {
+  const original = harness(); await original.sessions.ensure(original.spec); await original.sessions.stop()
+  const saved = original.data.get('runtime:codex:session:worker-a') as { toolSchema?: string }
+  delete saved.toolSchema
+  const rpc = new FakeCodex(); rpc.threads = original.rpc.threads
+  const restored = harness(original.data, rpc)
+  await expect(restored.sessions.ensure(restored.spec)).rejects.toThrow('Persistent tool schema unavailable')
+  expect(rpc.calls.some(call => call.method === 'thread/resume' || call.method === 'thread/start' || call.method === 'turn/start')).toBe(false)
+  expect(original.data.get('runtime:codex:session:worker-a')).toEqual(saved)
+})
+it('uses current tools when replacing an unsubmitted native thread with no rollout', async () => {
+  const legacy = { name: 'old_tool', description: 'Old', schema: z.object({}), execute: async () => null }
+  const added = { name: 'new_tool', description: 'New', schema: z.object({}), execute: async () => null }
+  const original = harness(undefined, undefined, undefined, undefined, () => [legacy])
+  await original.sessions.ensure(original.spec); await original.sessions.stop()
+  const rpc = new FakeCodex(); rpc.threads = original.rpc.threads
+  const request = rpc.request.bind(rpc)
+  vi.spyOn(rpc, 'request').mockImplementation(async (method, params) => {
+    if (method === 'thread/resume') throw new Error('no rollout found for thread id')
+    return request(method, params)
+  })
+  const restored = harness(original.data, rpc, undefined, undefined, actor => actor.toolProfile === 'compat-v1' ? [legacy] : [legacy, added])
+  await restored.sessions.ensure(restored.spec)
+  const start = rpc.calls.find(call => call.method === 'thread/start')!
+  expect(start.params.dynamicTools.map((tool: { name: string }) => tool.name)).toContain('new_tool')
+  expect(original.data.get('runtime:codex:empty-thread:thread-1')).toEqual({ sessionId: 'worker-a', replaced: true })
+})
+it('does not replace a missing native rollout after an input was submitted', async () => {
+  const original = harness(); await original.sessions.ensure(original.spec)
+  await original.sessions.deliver(original.spec.id, 'first', 'Already submitted'); await original.sessions.stop()
+  const rpc = new FakeCodex(); rpc.threads = original.rpc.threads
+  vi.spyOn(rpc, 'request').mockRejectedValue(new Error('no rollout found for thread id'))
+  const restored = harness(original.data, rpc)
+  await expect(restored.sessions.ensure(restored.spec)).rejects.toThrow('no rollout found')
+  expect(original.data.has('runtime:codex:empty-thread:thread-1')).toBe(false)
+  expect((original.data.get('runtime:codex:session:worker-a') as { threadId: string }).threadId).toBe('thread-1')
+})
 it('publishes only public progress for the active native turn without persisting private tool data', async () => {
   const h = harness(); await h.sessions.ensure(h.spec); await h.sessions.deliver('worker-a', 'one', 'PRIVATE_SENTINEL')
   const notify = (method: string, turnId: string, type: string, status?: string) => h.rpc.emit('notification', { method, params: { threadId: 'thread-1', turnId, item: { type, status, output: 'PRIVATE_SENTINEL' } } })

@@ -116,6 +116,7 @@ export class CodexSessions implements SessionRuntime {
     if (saved && (saved.cwd !== spec.cwd || saved.role !== spec.role || saved.model !== spec.model)) throw new Error('Persisted session configuration differs; migrate it explicitly')
     if (this.opened.has(spec.id) && saved?.threadId) return
     if (!saved) { saved = { ...spec, inputs: [] }; this.save(saved) }
+    if (saved.threadId && !saved.toolSchema) throw new Error('Persistent tool schema unavailable; migrate the native thread explicitly')
     let profile: 'current' | 'compat-v1' = 'current'
     let definitions = this.toolDefinitions(spec.id, profile), toolSchema = digest(JSON.stringify(definitions))
     if (saved.toolSchema && saved.toolSchema !== toolSchema) {
@@ -145,7 +146,7 @@ export class CodexSessions implements SessionRuntime {
         // with no submission intent is safe to replace; any submitted input is held.
         if (!errorText(error).includes('no rollout found for thread id') || saved.inputs.some(input => input.state !== 'queued' && input.state !== 'cancelled')) throw error
         this.options.store.set(`runtime:codex:empty-thread:${saved.threadId}`, { sessionId: spec.id, replaced: true })
-        delete saved.threadId; saved.creationUnknown = false; this.save(saved)
+        delete saved.threadId; delete saved.toolSchema; saved.creationUnknown = false; this.save(saved)
         return this.open(spec)
       }
       this.loaded.set(spec.id, saved)
