@@ -294,6 +294,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/index.ts` | The main plugin entry: reads the machine settings, starts the Runtime, and gives it the restart that a save of a Source's account uses |
 | `src/codex.ts` | Headless Codex runtime entry sharing the existing domain and extension contracts |
 | `src/runtime/ports.ts`, `codex-rpc.ts`, `codex-sessions.ts` | Portable session contracts, bounded app-server stdio transport, durable thread/input/tool journals and conservative recovery |
+| `src/runtime/activity.ts` | Optional in-process feed of finite public execution stages; no tool payloads or persistent events |
 | `src/runtime/codex-host.ts`, `codex-executor.ts`, `dsh-session.ts` | Codex composition and assignment adapter, plus the DSH bridge for portable Source image tools |
 | `src/runtime/codex-artifacts.ts` | Verified native image import into the owning task workspace with immutable content checks |
 | `src/runtime/routing.ts`, `backend-tools.ts` | Versioned editable task-category routes, pinned execution ownership, idempotent policy changes and Source-authorized management tools |

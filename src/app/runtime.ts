@@ -44,7 +44,8 @@ import { Sessions } from './sessions.ts'
 import { SourcePromptSections } from './source-prompt-sections.ts'
 import { dshRuntimeSession } from '../runtime/dsh-session.ts'
 import type { RuntimeSourceTools } from '../sources/host.ts'
-import type { RuntimeSession } from '../runtime/ports.ts'
+import type { RuntimeActivity, RuntimeSession } from '../runtime/ports.ts'
+import { activitySource, RuntimeActivityFeed } from '../runtime/activity.ts'
 import { RoutedExecutor, saveRoutingPolicy } from '../runtime/routing.ts'
 import { CodexWorkerBackend } from '../runtime/codex-worker-backend.ts'
 import { backendTools, assertBackendAuthorization } from '../runtime/backend-tools.ts'
@@ -87,6 +88,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly promptSections = new SourcePromptSections()
   private readonly portableTools = new Map<string, RuntimeSourceTools>()
   private readonly portableGuards = new Set<(session: RuntimeSession, name: string) => string | undefined>()
+  private readonly activityFeed = new RuntimeActivityFeed()
   private readonly backendAuthorizers = new Map<string, (trigger: Trigger, signal: AbortSignal) => Promise<void>>()
   registerPromptSection(name: string, render: () => string): () => void { return this.promptSections.register(name, render) }
   registerSessionTools(...args: Parameters<Sessions['registerSessionTools']>): () => void { return this.sessions.registerSessionTools(...args) }
@@ -100,6 +102,7 @@ export class Runtime extends Service implements SourceHost {
     this.backendAuthorizers.set(source, check); return () => { this.backendAuthorizers.delete(source) }
   }
   registerToolGuard(guard: (session: RuntimeSession, name: string) => string | undefined): () => void { this.portableGuards.add(guard); return () => { this.portableGuards.delete(guard) } }
+  registerRuntimeActivity(source: string, listener: (activity: RuntimeActivity) => void): () => void { return this.activityFeed.subscribe(source, listener) }
   private runtimeTools(): Tool[] {
     return backendTools({ list: () => this.executor.list(), policy: () => this.executor.policy(), update: (revision, patch, requestId) => saveRoutingPolicy(this.store, revision, patch, requestId), trigger: id => this.store.triggers.get(id),
       authorize: async (trigger, _kind, signal) => {
@@ -185,6 +188,7 @@ export class Runtime extends Service implements SourceHost {
       routed.register({ kind: 'dsh', executor: this.dshExecutor, available: () => !this.closing() })
       const codexHealth = board.claim('backend:codex')
       this.codexWorkers = new CodexWorkerBackend({ store, get engine() { return runtime.engine }, effects, slots, stateDir: machine.stateDir,
+        onActivity: activity => { const source = activitySource(store, activity); if (source) this.activityFeed.emit(source, activity) },
         lifetime: this.lifetime, paused: () => this.paused(), closing: () => this.closing(), owns: ticket => routed.owns(ticket, 'codex'),
         sourceLink: link, relay: (id, text) => sessions.relay(id, text),
         allowed: id => { const ticket = store.tickets.get(id), origin = ticket && store.triggers.get(ticket.origin.triggerId); return !!origin && !origin.meta.offline_backlog && sources.scope(origin).listened },

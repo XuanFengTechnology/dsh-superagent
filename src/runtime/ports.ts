@@ -29,6 +29,13 @@ export interface RuntimeEvent {
   artifacts?: RuntimeArtifact[]
   artifactErrors?: string[]
 }
+/** Ephemeral public progress only; never includes tool arguments, output or reasoning. */
+export interface RuntimeActivity {
+  sessionId: string
+  requestId: string
+  turnId: string
+  phase: 'working' | 'searching' | 'writing' | 'running' | 'tool_done' | 'tool_failed' | 'done' | 'failed'
+}
 export interface RuntimeStore {
   get<T>(key: string): T | undefined
   set(key: string, value: unknown): void

@@ -2,7 +2,7 @@
 import { CodexSessions, CodexReasoningEffort } from './codex-sessions.ts'
 import { CodexExecutor, type CodexExecutorHost } from './codex-executor.ts'
 import { connectCodex, type BackendCodexConfig } from './remote-codex.ts'
-import type { RuntimeSession, SessionSpec } from './ports.ts'
+import type { RuntimeActivity, RuntimeSession, SessionSpec } from './ports.ts'
 import type { Tool } from '../app/tools/tool.ts'
 import { z } from 'zod'
 import { routingPolicy } from './routing.ts'
@@ -20,6 +20,7 @@ export interface CodexWorkerHost extends Omit<CodexExecutorHost, 'sessions' | 'm
   tools(session: RuntimeSession): Tool[]
   allowed(ticketId: string): boolean
   report(ready: boolean, detail: string): void
+  onActivity?(activity: RuntimeActivity): void
 }
 /** Starts a verified local app-server lazily and retains pinned worker histories across reconnects. */
 export class CodexWorkerBackend {
@@ -77,7 +78,7 @@ export class CodexWorkerBackend {
       this.config = config
       this.disconnected = false
       const workerOptions = CodexWorkerOptions.parse(this.host.store.get('runtime:codex:worker-options') ?? {})
-      this.sessions = new CodexSessions({ store: this.host.store, connection: rpc, ...workerOptions, remote,
+      this.sessions = new CodexSessions({ store: this.host.store, connection: rpc, ...workerOptions, remote, onActivity: activity => this.host.onActivity?.(activity),
         prompt: spec => this.host.prompt(spec), tools: session => this.host.tools(session),
         authorize: (sessionId, requestId) => {
           if (this.host.closing() || this.host.paused()) throw new Error('Host paused or stopping')

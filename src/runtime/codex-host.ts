@@ -33,7 +33,8 @@ import { CodexSessions, type CodexSessionOptions } from './codex-sessions.ts'
 import { CodexExecutor } from './codex-executor.ts'
 import { RoutedExecutor, saveRoutingPolicy } from './routing.ts'
 import { backendTools, assertBackendAuthorization } from './backend-tools.ts'
-import type { RuntimeSession, SessionSpec } from './ports.ts'
+import type { RuntimeActivity, RuntimeSession, SessionSpec } from './ports.ts'
+import { activitySource, RuntimeActivityFeed } from './activity.ts'
 
 export interface CodexHostOptions {
   stateDir: string
@@ -77,6 +78,7 @@ export class CodexHost implements SourceHost {
   private readonly sourcePrompts = new SourcePromptSections()
   private readonly sourceTools = new Map<string, RuntimeSourceTools>()
   private readonly guards = new Set<(session: RuntimeSession, name: string) => string | undefined>()
+  private readonly activityFeed = new RuntimeActivityFeed()
   private readonly backendAuthorizers = new Map<string, (trigger: Trigger, signal: AbortSignal) => Promise<void>>()
   private readonly release: () => void
   private readonly deployment: Deployment
@@ -129,6 +131,7 @@ export class CodexHost implements SourceHost {
         this.resolveFailure(error instanceof Error ? error : new Error('Codex disconnected'))
       })
       this.backend = new CodexSessions({ store: this.store, connection: this.connection,
+        onActivity: activity => { const source = activitySource(this.store, activity); if (source) this.activityFeed.emit(source, activity) },
         sandbox: options.sandbox ?? 'workspace-write', imageInput: options.imageInput, config: options.config,
         authorize: (sessionId, requestId) => {
           if (this.paused()) throw new Error('Runtime is paused or stopping')
@@ -222,6 +225,7 @@ export class CodexHost implements SourceHost {
     this.sourceTools.set(namespace, factory); return () => { this.sourceTools.delete(namespace) }
   }
   registerToolGuard(guard: (session: RuntimeSession, name: string) => string | undefined): () => void { this.guards.add(guard); return () => { this.guards.delete(guard) } }
+  registerRuntimeActivity(source: string, listener: (activity: RuntimeActivity) => void): () => void { return this.activityFeed.subscribe(source, listener) }
   registerBackendAuthorizer(source: string, check: (trigger: Trigger, signal: AbortSignal) => Promise<void>): () => void {
     if (this.backendAuthorizers.has(source)) throw new Error('Backend authorizer already registered')
     this.backendAuthorizers.set(source, check); return () => { this.backendAuthorizers.delete(source) }

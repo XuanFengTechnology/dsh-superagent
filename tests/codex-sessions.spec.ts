@@ -4,20 +4,34 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { CodexSessions, type CodexSessionOptions } from '../src/runtime/codex-sessions.ts'
-import type { RuntimeEvent, RuntimeStore } from '../src/runtime/ports.ts'
+import type { RuntimeActivity, RuntimeEvent, RuntimeStore } from '../src/runtime/ports.ts'
 import { FakeCodex } from './fixtures/codex.ts'
 const stopping: CodexSessions[] = []
 afterEach(async () => { for (const sessions of stopping.splice(0)) await sessions.stop() })
 function harness(data = new Map<string, unknown>(), rpc = new FakeCodex(), authorize?: CodexSessionOptions['authorize'], reasoningEffort?: CodexSessionOptions['reasoningEffort']) {
   const store: RuntimeStore = { get: <T>(key: string) => structuredClone(data.get(key)) as T | undefined,
     set: (key, value) => { data.set(key, structuredClone(value)) }, keys: prefix => [...data.keys()].filter(key => key.startsWith(prefix)) }
-  const events: RuntimeEvent[] = [], write = vi.fn(async (args: unknown) => ({ saved: z.object({ value: z.string() }).parse(args).value }))
+  const events: RuntimeEvent[] = [], activity: RuntimeActivity[] = [], write = vi.fn(async (args: unknown) => ({ saved: z.object({ value: z.string() }).parse(args).value }))
   const sessions = new CodexSessions({ store, connection: rpc, sandbox: 'workspace-write', prompt: () => 'Keep task scope.',
-    authorize, reasoningEffort, tools: () => [{ name: 'write_once', description: 'Test write', schema: z.object({ value: z.string() }), execute: write }], onEvent: event => { events.push(event) } })
+    authorize, reasoningEffort, tools: () => [{ name: 'write_once', description: 'Test write', schema: z.object({ value: z.string() }), execute: write }], onEvent: event => { events.push(event) }, onActivity: event => { activity.push(event) } })
   stopping.push(sessions)
   const spec = { id: 'worker-a', cwd: process.cwd(), role: 'worker' as const, model: 'test-model' }
-  return { sessions, rpc, data, events, write, spec, store }
+  return { sessions, rpc, data, events, activity, write, spec, store }
 }
+it('publishes only public progress for the active native turn without persisting private tool data', async () => {
+  const h = harness(); await h.sessions.ensure(h.spec); await h.sessions.deliver('worker-a', 'one', 'PRIVATE_SENTINEL')
+  const notify = (method: string, turnId: string, type: string, status?: string) => h.rpc.emit('notification', { method, params: { threadId: 'thread-1', turnId, item: { type, status, output: 'PRIVATE_SENTINEL' } } })
+  notify('item/started', 'turn-1', 'reasoning')
+  notify('item/started', 'other-turn', 'commandExecution')
+  notify('item/started', 'turn-1', 'webSearch')
+  notify('item/completed', 'turn-1', 'webSearch', 'completed')
+  h.rpc.call('thread-1', 'write_once', { value: 'PRIVATE_SENTINEL' }, 'tool')
+  await vi.waitFor(() => expect(h.rpc.replies.get('tool')?.success).toBe(true))
+  h.rpc.finish('thread-1', 'turn-1')
+  expect(h.activity.map(item => item.phase)).toEqual(['working', 'searching', 'tool_done', 'running', 'tool_done', 'done'])
+  expect(h.activity.every(item => item.sessionId === 'worker-a' && item.requestId === 'one' && item.turnId === 'turn-1')).toBe(true)
+  expect(JSON.stringify(h.activity)).not.toContain('PRIVATE_SENTINEL')
+})
 it.each([undefined, 'xhigh'] as const)('applies reasoning effort %s to every turn after thread reuse and restart', async effort => {
   const h = harness(undefined, undefined, undefined, effort)
   await h.sessions.ensure(h.spec); await h.sessions.deliver(h.spec.id, 'first', 'First')

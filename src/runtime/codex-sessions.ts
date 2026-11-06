@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { Tool } from '../app/tools/tool.ts'
 import type { CodexConnection, RpcMessage } from './codex-rpc.ts'
-import type { RuntimeEvent, RuntimeSession, RuntimeStore, SessionRuntime, SessionSpec } from './ports.ts'
+import type { RuntimeActivity, RuntimeEvent, RuntimeSession, RuntimeStore, SessionRuntime, SessionSpec } from './ports.ts'
 import type { RuntimeArtifact } from './ports.ts'
 import { nativeImageArtifact } from './codex-artifacts.ts'
 import type { RemoteWorkspaces } from './remote-codex.ts'
@@ -27,6 +27,7 @@ export interface CodexSessionOptions {
   prompt(spec: SessionSpec): string
   tools(session: RuntimeSession): Tool[]
   onEvent(event: RuntimeEvent): void
+  onActivity?(activity: RuntimeActivity): void
   /** Revalidates durable queued inputs after a restart as well as during this process. */
   authorize?(sessionId: string, requestId: string): 'cancel' | void
   sandbox: 'read-only' | 'workspace-write' | 'danger-full-access'
@@ -211,6 +212,7 @@ export class CodexSessions implements SessionRuntime {
       if (!terminal(active)) { active.turnId = result.turn.id; active.state = 'accepted'; this.save(current) }
       this.acceptedNotices(id, active)
       this.publish({ sessionId: id, requestId: input.id, turnId: result.turn.id, type: 'accepted' })
+      if (active.state === 'accepted') this.activity(id, result.turn.id, 'working')
       this.resolveWaiter(id, input.id)
       if (result.turn.status !== 'inProgress') this.finished(id, input.id, result.turn)
     } catch (error) {
@@ -226,6 +228,12 @@ export class CodexSessions implements SessionRuntime {
     if (!params || typeof params.threadId !== 'string') return
     const saved = [...this.loaded.values()].find(session => session.threadId === params.threadId)
     if (!saved) return
+    if ((message.method === 'item/started' || message.method === 'item/completed') && typeof params.turnId === 'string' && params.item && typeof params.item === 'object') {
+      const item = params.item as { type?: unknown; status?: unknown }
+      const phases: Record<string, RuntimeActivity['phase']> = { commandExecution: 'running', fileChange: 'writing', webSearch: 'searching', mcpToolCall: 'running', dynamicToolCall: 'running' }
+      if (typeof item.type === 'string' && phases[item.type]) this.activity(saved.id, params.turnId,
+        message.method === 'item/started' ? phases[item.type]! : item.status === 'failed' ? 'tool_failed' : 'tool_done')
+    }
     if (message.method === 'thread/tokenUsage/updated') {
       this.options.store.set(`runtime:codex:usage:${saved.id}`, params.tokenUsage); return
     }
@@ -246,6 +254,7 @@ export class CodexSessions implements SessionRuntime {
         input.turnId = turn.id; input.state = 'accepted'; this.save(current)
         this.acceptedNotices(saved.id, input)
         this.publish({ sessionId: saved.id, requestId: input.id, turnId: turn.id, type: 'accepted' })
+        this.activity(saved.id, turn.id, 'working')
         this.resolveWaiter(saved.id, input.id)
       }
       return
@@ -275,8 +284,14 @@ export class CodexSessions implements SessionRuntime {
     // A completed input and its report intent must survive together. Native side
     // effects triggered by event consumers run only after this transaction commits.
     if (this.options.store.atomic) this.options.store.atomic(commit); else commit()
+    this.emitActivity({ sessionId: id, requestId, turnId: turn.id, phase: type === 'completed' ? 'done' : 'failed' })
     this.resolveWaiter(id, requestId)
     setTimeout(() => this.kick(id), 0)
+  }
+  private emitActivity(activity: RuntimeActivity): void { try { this.options.onActivity?.(activity) } catch { /* optional progress never affects execution */ } }
+  private activity(sessionId: string, turnId: string, phase: RuntimeActivity['phase']): void {
+    const input = this.read(sessionId).inputs.find(value => value.turnId === turnId && value.state === 'accepted')
+    if (input) this.emitActivity({ sessionId, requestId: input.id, turnId, phase })
   }
   private publish(event: RuntimeEvent): void {
     const key = `runtime:codex:event:${digest(`${event.sessionId}\0${event.requestId}\0${event.type}\0${event.turnId ?? ''}`)}`
@@ -309,6 +324,7 @@ export class CodexSessions implements SessionRuntime {
         active.state = 'accepted'; active.turnId = turn.id; this.save(current)
         this.acceptedNotices(id, active)
         this.publish({ sessionId: id, requestId: input.id, turnId: turn.id, type: 'accepted' })
+        this.activity(id, turn.id, 'working')
       } else this.finished(id, input.id, turn)
     }
   }
@@ -353,10 +369,12 @@ export class CodexSessions implements SessionRuntime {
       if (submitted) {
         submitted.state = 'accepted'; submitted.turnId = params.turnId; this.save(current); this.acceptedNotices(saved.id, submitted)
         this.publish({ sessionId: saved.id, requestId: submitted.id, turnId: params.turnId, type: 'accepted' })
+        this.activity(saved.id, params.turnId, 'working')
         this.resolveWaiter(saved.id, submitted.id)
       }
       const tool = this.tools(saved.id).find(tool => tool.name === params.tool)
       if (!tool) throw new Error('Tool is not authorized in this session')
+      this.activity(saved.id, params.turnId, 'running')
       const key = `runtime:codex:tool:${digest(`${saved.id}\0${params.turnId}\0${params.callId}`)}`
       const fingerprint = digest(JSON.stringify([params.tool, params.arguments])), receipt = this.options.store.get<ToolReceipt>(key)
       if (receipt && receipt.fingerprint !== fingerprint) throw new Error('Tool call ID conflict')
@@ -377,6 +395,7 @@ export class CodexSessions implements SessionRuntime {
         this.options.store.set(key, { fingerprint, state: 'done', result })
       }
     } catch (error) { result = failure(error) }
+    if (saved && typeof params.turnId === 'string') this.activity(saved.id, params.turnId, result.success ? 'tool_done' : 'tool_failed')
     connection.respond(message.id, result)
   }
   async interrupt(id: string, keepQueue = false): Promise<void> {

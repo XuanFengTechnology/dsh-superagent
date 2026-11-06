@@ -6,7 +6,7 @@ import type { SourceRegistry } from './registry.ts'
 import type { SetupProblem } from '../setup.ts'
 import type { Family, Key } from '../kv.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { RuntimeSession } from '../runtime/ports.ts'
+import type { RuntimeSession, RuntimeActivity } from '../runtime/ports.ts'
 import type { Tool } from '../app/tools/tool.ts'
 import { fill } from '../infra/text.ts'
 
@@ -31,6 +31,8 @@ export interface SourceHost {
   registerSessionTools?(namespace: string, factory: SourceSessionTools): () => void
   /** Runtime-neutral Source tools. Legacy DSH factories remain supported separately. */
   registerRuntimeTools?(namespace: string, factory: RuntimeSourceTools): () => void
+  /** Ephemeral, bounded-vocabulary execution stages for trusted Sources; never persisted or put into prompts. */
+  registerRuntimeActivity?(source: string, listener: (activity: RuntimeActivity) => void): () => void
   /** Current Source authorization for a fresh request to connect an already-installed local backend. */
   registerBackendAuthorizer?(source: string, check: (trigger: Trigger, signal: AbortSignal) => Promise<void>): () => void
   registerToolGuard?(guard: (session: RuntimeSession, name: string) => string | undefined): () => void

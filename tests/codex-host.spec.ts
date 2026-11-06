@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { CodexHost } from '../src/runtime/codex-host.ts'
 import type { OutboundMessage, Trigger } from '../src/core/index.ts'
+import type { RuntimeActivity } from '../src/runtime/ports.ts'
 import { FakeCodex } from './fixtures/codex.ts'
 
 const cleanup: (() => Promise<void>)[] = []
@@ -33,6 +34,24 @@ async function harness() {
   }
   return { host, rpc, sent, message, call }
 }
+it('exposes ephemeral Codex worker activity to registered Sources and supports unsubscribe', async () => {
+  const h = await harness(), activity: RuntimeActivity[] = []
+  const dispose = h.host.registerRuntimeActivity('chat', value => { activity.push(value) })
+  const other: RuntimeActivity[] = []
+  const disposeOther = h.host.registerRuntimeActivity('another-source', value => { other.push(value) })
+  h.host.receive(h.message('activity-input'))
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))
+  await h.call('thread-1', 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: 'activity-input', title: 'Work', worktree_name: 'work', acknowledgement: '收到。' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(1))
+  const ticket = h.host.store.tickets.open()[0]!, turnId = h.rpc.threads.get('thread-2')!.turns[0]!.id
+  const event = { method: 'item/started', params: { threadId: 'thread-2', turnId, item: { type: 'commandExecution', command: 'PRIVATE_SENTINEL' } } }
+  h.rpc.emit('notification', event)
+  expect(activity.some(value => value.sessionId === `worker-${ticket.id}` && value.phase === 'running')).toBe(true)
+  expect(other).toEqual([])
+  expect(JSON.stringify(activity)).not.toContain('PRIVATE_SENTINEL')
+  const count = activity.length; dispose(); disposeOther(); h.rpc.emit('notification', event)
+  expect(activity).toHaveLength(count)
+})
 it('uses the existing routing, report and reply tools for persistent main/worker sessions', async () => {
   const h = await harness(); expect(h.host.receive(h.message('original'))).toBe('stored')
   await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBeGreaterThan(0))
