@@ -57,10 +57,13 @@ On Windows DESKTOP-4FJ68BE with the pinned CLI and `gpt-6-astra`, live verificat
 
 Live tests are explicit opt-in and use the existing local Codex login/model allowance:
 
+On 2026-11-06, the isolated `tests/codex-activity-live.spec.ts` passed with this Windows machine's Codex CLI `0.166.0-alpha.6` and `gpt-6-astra`: a synthetic dynamic tool call produced working, running, tool-completed and terminal activity without including the synthetic input. This verifies this native session's event path, not a production employee, the platform client, or other CLI versions.
+
 ```powershell
 $env:SUPERAGENT_LIVE_CODEX = 'C:\absolute\pinned\codex.exe'
 $env:SUPERAGENT_LIVE_MODEL = 'gpt-6-astra'
 pnpm exec vitest run tests/codex-live.spec.ts
+pnpm exec vitest run tests/codex-activity-live.spec.ts
 # Optional native image generation test:
 $env:SUPERAGENT_LIVE_IMAGE = '1'
 pnpm exec vitest run tests/codex-live.spec.ts -t 'native image generation artifact'
