@@ -36,6 +36,8 @@ export interface RoutedBackend {
   executor: Executor & { prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket; resume(): void | Promise<void>; activeCount(): number }
   available(): boolean
   configured?(): boolean
+  /** Counts known live work even when an optional backend is disconnected. */
+  activeCount?(): number
 }
 
 /** Only direct text is considered; quotations/code are data, not routing instructions. */
@@ -102,5 +104,5 @@ export class RoutedExecutor implements Executor {
   deliver(ticket: Ticket, assignment: Assignment): void { this.target(ticket).executor.deliver(ticket, assignment) }
   stop(ticket: Ticket, assignment: Assignment, reason: string): void { this.target(ticket).executor.stop(ticket, assignment, reason) }
   async resume(): Promise<void> { for (const backend of this.backends.values()) if (backend.available()) await backend.executor.resume() }
-  activeCount(): number { return [...this.backends.values()].reduce((sum, backend) => sum + backend.executor.activeCount(), 0) }
+  activeCount(): number { return [...this.backends.values()].reduce((sum, backend) => sum + (backend.activeCount?.() ?? backend.executor.activeCount()), 0) }
 }

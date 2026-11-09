@@ -6,7 +6,7 @@ import { Store } from '../src/app/store.ts'
 import { CodexWorkerBackend, type CodexWorkerHost } from '../src/runtime/codex-worker-backend.ts'
 import type { CodexSessions } from '../src/runtime/codex-sessions.ts'
 import { FakeCodex } from './fixtures/codex.ts'
-import { DEFAULT_ROUTES } from '../src/runtime/routing.ts'
+import { DEFAULT_ROUTES, RoutedExecutor } from '../src/runtime/routing.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => { for (const stop of cleanup.splice(0)) await stop(); vi.useRealTimers() })
@@ -41,6 +41,19 @@ it('recovers a failed startup without delaying ordinary intake', async () => {
   const h = fixture(); h.connect.mockRejectedValueOnce(new Error('No login'))
   await h.backend.restore(); expect(h.backend.available()).toBe(false)
   await vi.advanceTimersByTimeAsync(60_000); expect(h.backend.available()).toBe(true)
+})
+it('keeps routed load readable when startup fails with an existing Codex ticket', async () => {
+  const h = fixture(); h.connect.mockRejectedValueOnce(new Error('No login'))
+  const open = vi.spyOn(h.store.tickets, 'open').mockReturnValue([{ id: 'old', execution: { backend: 'codex' } }] as never)
+  await h.backend.restore()
+  const router = new RoutedExecutor(h.store, 'dsh')
+  router.register({ kind: 'codex', executor: h.backend.executor, available: () => h.backend.available(), activeCount: () => h.backend.activeTickets().length })
+  expect(() => h.backend.executor.activeCount()).toThrow('Codex is not connected')
+  expect(router.activeCount()).toBe(0)
+  open.mockReturnValue([])
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(h.backend.available()).toBe(true)
+  expect(router.activeCount()).toBe(0)
 })
 it('does not enable automatic probing without an operator-configured fallback', async () => {
   const h = fixture(false); await h.backend.restore(); h.peers[0]!.emit('disconnect')

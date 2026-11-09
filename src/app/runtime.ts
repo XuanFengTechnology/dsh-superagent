@@ -210,7 +210,7 @@ export class Runtime extends Service implements SourceHost {
             return tool.execute(args, signal)
           } }))
         }, report: (ready, detail) => codexHealth.set({ state: ready ? 'ready' : 'error', detail }) })
-      routed.register({ kind: 'codex', executor: this.codexWorkers.executor, available: () => this.codexWorkers.available(), configured: () => this.codexWorkers.configured() })
+      routed.register({ kind: 'codex', executor: this.codexWorkers.executor, available: () => this.codexWorkers.available(), configured: () => this.codexWorkers.configured(), activeCount: () => this.codexWorkers.activeTickets().length })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
