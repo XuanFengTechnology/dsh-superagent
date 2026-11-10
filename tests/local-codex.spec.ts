@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, isAbsolute } from 'node:path'
 import { connectLocalCodex, discoverCodex, probeCodex, requireCodexVersion, VERIFIED_CODEX_VERSIONS } from '../src/runtime/local-codex.ts'
@@ -7,8 +7,33 @@ import { FakeCodex } from './fixtures/codex.ts'
 
 it('accepts verified desktop and stable CLI builds while rejecting unverified protocols', () => {
   for (const version of VERIFIED_CODEX_VERSIONS) expect(() => requireCodexVersion(version)).not.toThrow()
-  for (const version of ['codex-cli 0.165.0-alpha.1.2', 'codex-cli 0.166.1', 'codex-cli 0.166.0-alpha.7', ''])
+  expect(() => requireCodexVersion('codex-cli 0.167.0')).not.toThrow()
+  for (const version of ['codex-cli 0.165.0-alpha.1.2', 'codex-cli 0.166.1', 'codex-cli 0.166.0-alpha.7', 'codex-cli 0.167.0-alpha.1', 'codex-cli 0.167.1', ''])
     expect(() => requireCodexVersion(version)).toThrow('has not been verified')
+})
+
+it.each(['relative', 'empty', 'missing', 'directory'])('rejects a %s saved launcher even when another Codex is installed', kind => {
+  const directory = mkdtempSync(join(tmpdir(), 'superagent-discovery-'))
+  const fallback = join(directory, process.platform === 'win32' ? 'codex.exe' : 'codex')
+  try {
+    writeFileSync(fallback, '')
+    vi.stubEnv('CODEX_APP_RUNTIME_CLI_PATH', fallback)
+    vi.stubEnv('PATH', directory)
+    expect(discoverCodex()).toBe(fallback)
+    const preferred = kind === 'relative' ? 'codex-api' : kind === 'empty' ? '' : kind === 'missing' ? join(directory, 'missing') : directory
+    expect(() => discoverCodex(preferred)).toThrow('Configured Codex executable must be an existing absolute file')
+  } finally { vi.unstubAllEnvs(); rmSync(directory, { recursive: true, force: true }) }
+})
+
+it('keeps an existing saved launcher ahead of automatic discovery', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'superagent-discovery-'))
+  const preferred = join(directory, 'codex-api'), fallback = join(directory, 'other-codex')
+  try {
+    writeFileSync(preferred, ''); writeFileSync(fallback, '')
+    vi.stubEnv('CODEX_APP_RUNTIME_CLI_PATH', fallback)
+    expect(discoverCodex(preferred)).toBe(preferred)
+    expect(discoverCodex()).toBe(fallback)
+  } finally { vi.unstubAllEnvs(); rmSync(directory, { recursive: true, force: true }) }
 })
 
 it.each(['READY', 'READY.'])('requires a real READY completion before accepting a backend: %s', async reply => {

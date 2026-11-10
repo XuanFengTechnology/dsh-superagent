@@ -8,13 +8,19 @@ import { CodexRpc, type CodexConnection } from './codex-rpc.ts'
 
 export interface LocalCodexConfig { executable: string; model: string; version: string }
 /** Exact builds exercised with dynamic tools, concurrent threads and persistent resume. */
-export const VERIFIED_CODEX_VERSIONS = ['codex-cli 0.166.0-alpha.5.1', 'codex-cli 0.166.0', 'codex-cli 0.166.0-alpha.6'] as const
+export const VERIFIED_CODEX_VERSIONS = ['codex-cli 0.166.0-alpha.5.1', 'codex-cli 0.166.0', 'codex-cli 0.166.0-alpha.6', 'codex-cli 0.167.0'] as const
 export function requireCodexVersion(version: string): void {
   if (!VERIFIED_CODEX_VERSIONS.some(known => known === version)) throw new Error('Installed Codex protocol version has not been verified by this runtime')
 }
 export function discoverCodex(preferred?: string): string {
+  // A saved launcher may select a different account; never replace it with another installation.
+  if (preferred !== undefined) {
+    if (!isAbsolute(preferred) || !existsSync(preferred) || !statSync(preferred).isFile())
+      throw new Error('Configured Codex executable must be an existing absolute file; restore it before reconnecting')
+    return preferred
+  }
   const name = process.platform === 'win32' ? 'codex.exe' : 'codex'
-  const candidates = [preferred, process.env.CODEX_APP_RUNTIME_CLI_PATH,
+  const candidates = [process.env.CODEX_APP_RUNTIME_CLI_PATH,
     ...(process.env.PATH ?? '').split(delimiter).filter(isAbsolute).map(directory => join(directory, name)),
     join(homedir(), '.local', 'bin', name), '/opt/homebrew/bin/codex', '/usr/local/bin/codex',
     '/Applications/Codex.app/Contents/Resources/codex']
