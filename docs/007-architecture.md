@@ -352,6 +352,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/source-parent.ts` | Bounded on-demand Source reply-parent lookup, scoped cursors, authorization refresh and stable text-page validation |
+| `src/app/source-history.ts` | Source conversation indexes and exact original reads with snapshot references, whole-thread scope checks and bounded page metadata |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
 | `src/app/tools/main.ts` | The main Session's tools |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
@@ -432,6 +433,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/context-lifecycle.spec.ts` | Native Session surface replacement/replay, protected operator history, complete tool pairs, deduplication, admission, cancellation, and context recall |
 | `tests/source-parent.spec.ts` | Lazy lookup of unstored reply parents, bounded Source pages, revoked scope, original-text consistency, cursor/session isolation and cache eviction |
+| `tests/source-history.spec.ts` | Source index/original navigation, snapshot and cursor isolation, current conversation grants, changed/deleted text and bounded metadata |
 | `tests/context-cost.spec.ts` | Cache hit/miss cost scenarios, warm-up, output, summaries and retrieval overhead |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |

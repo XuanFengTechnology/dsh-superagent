@@ -17,8 +17,9 @@ import { SourceRegistry } from '../sources/registry.ts'
 import type { SourceHost, SourceContext, RuntimeSourceTools } from '../sources/host.ts'
 import { sourceContextOf } from '../app/source-context.ts'
 import { TextCache } from '../app/cache.ts'
-import { candidateCard, repliedTo, replyContext, sourceLink, type LinkHost } from '../app/links.ts'
+import { candidateCard, repliedTo, replyContext, historyContext, sourceLink, type LinkHost } from '../app/links.ts'
 import { SourceParentReads } from '../app/source-parent.ts'
+import { SourceHistoryReads } from '../app/source-history.ts'
 import { eventNotice, followupNotice } from '../app/notices.ts'
 import { mainTools, type MainToolsHost } from '../app/tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from '../app/tools/executor.ts'
@@ -205,6 +206,8 @@ export class CodexHost implements SourceHost {
         feishuPageSize: () => 20, sourceLink: link,
         repliedTo: (trigger, ticket) => repliedTo(links, trigger, ticket),
         replyContext: (trigger, ticket) => replyContext(links, trigger, ticket),
+        historyContext: (trigger, ticket) => historyContext(links, trigger, ticket),
+        sourceHistory: new SourceHistoryReads({ store: this.store, sources: this.sources, commands: this.commands }),
         sourceParent: new SourceParentReads({ store: this.store, sources: this.sources, commands: this.commands, pages }), runtimeResources: {
           transcript: async id => (await this.backend.turns(id)).flatMap(turn => (turn.items ?? []).flatMap(item => {
             if (item.type === 'agentMessage') return [{ type: 'assistant/message', message: { role: 'assistant', content: [{ type: 'text', text: item.text ?? '' }] } }]

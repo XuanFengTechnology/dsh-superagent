@@ -11,15 +11,17 @@ import { FakeCodex } from './fixtures/codex.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => { for (const dispose of cleanup.splice(0)) await dispose() })
-async function harness(repliesTo?: (trigger: Trigger) => string | undefined, readParent?: (trigger: Trigger) => Promise<ContextPart>) {
+async function harness(repliesTo?: (trigger: Trigger) => string | undefined, readParent?: (trigger: Trigger) => Promise<ContextPart>,
+  readThread?: (trigger: Trigger, cursor?: string) => Promise<ContextPart>) {
   const directory = mkdtempSync(join(tmpdir(), 'superagent-codex-')), rpc = new FakeCodex(), sent: OutboundMessage[] = []
   const host = new CodexHost({ stateDir: join(directory, 'state'), workspace: join(directory, 'work'), model: 'test-model',
     process: { executable: process.execPath }, connection: rpc })
   cleanup.push(async () => { await host.stop(); rmSync(directory, { recursive: true, force: true }) })
   host.sources.register({ kind: 'chat', title: { en: 'Chat', zh: '聊天' }, description: { en: 'Test', zh: '测试' }, schema: z.object({}), fields: [], health: ['chat'],
     scope: () => ({ listened: true, observed: false, row: 'direct' }), ...repliesTo ? { repliesTo } : {},
-    threadContext: readParent ? { messageId: trigger => trigger.id,
-      read: async (_commands, trigger, part) => part === 'parent' ? readParent(trigger) : { messages: [], body: {} } } : undefined,
+    threadContext: readParent || readThread ? { messageId: trigger => trigger.id,
+      read: async (_commands, trigger, part, cursor) => part === 'parent' && readParent ? readParent(trigger)
+        : part === 'thread' && readThread ? readThread(trigger, cursor) : { messages: [], body: {} } } : undefined,
     channel: {
       send: async (_host, message) => { if (!sent.some(item => item.id === message.id)) sent.push(message); return 'sent' },
       link: () => ({ url: '', label: { en: 'chat', zh: '聊天' } }),
@@ -97,6 +99,75 @@ it('gives the Codex worker an on-demand parent read when an earlier employee rep
   expect(JSON.stringify(original)).toContain(earlier.text)
   expect(readParent).toHaveBeenCalledTimes(1)
   expect(h.host.store.triggers.get(earlier.id)).toBeUndefined()
+})
+
+it('lets a private Codex worker browse unstored conversation history and read one sent reply only on demand', async () => {
+  const original = 'İ😀 exact dimensions=21×34; '.repeat(450)
+  const earlier = { id: 'sent-history-reply', from: 'assistant', at: '2026-01-01T00:00:00.000Z', text: original,
+    bot: true as const, participant: 'agent' as const }
+  const recent = Array.from({ length: 9 }, (_, i) => ({ id: `remote-${i}`, from: 'person',
+    at: new Date(Date.UTC(2026, 0, 2, 0, i)).toISOString(),
+    text: `${i === 8 ? 'Latest correction: review the new dimensions first.' : `Recent discussion ${i}.`} ${'Background '.repeat(150)}UNRELATED_FULL_BODY_${i}` }))
+  const readThread = vi.fn(async (_trigger: Trigger, cursor?: string): Promise<ContextPart> => cursor === undefined
+    ? { messages: recent, next: 'older/1', initialWindow: true, body: { complete: false, private_extra: 'SOURCE_BODY_SENTINEL' } }
+    : { messages: [earlier], body: { complete: true, private_extra: 'SOURCE_BODY_SENTINEL' } })
+  const h = await harness(undefined, undefined, readThread)
+  const request = { ...h.message('history-request'), text: 'Check the earlier dimensions before preparing the updated draft.' }
+  h.host.receive(request)
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))
+  await h.call('thread-1', 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: request.id,
+    title: 'Check earlier dimensions', worktree_name: 'earlier-dimensions', acknowledgement: 'Checking the earlier discussion.' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(1))
+  const catalog = JSON.stringify(h.rpc.calls.filter(call => call.method === 'thread/start')[1]!.params.dynamicTools)
+  expect(turnInput(h.rpc, 'thread-2').trigger).not.toHaveProperty('replies_to')
+  const anchor = await h.call('thread-2', 'orchestrator_read', { resource: `trigger/${request.id}` })
+  expect(anchor).toMatchObject({ history: { read: `source-thread/${request.id}`, coverage: 'source_thread_history' } })
+  const thread = await h.call('thread-2', 'orchestrator_read', { resource: 'thread/chat:dm' })
+  expect(thread.history).toEqual(anchor.history)
+  expect(readThread).not.toHaveBeenCalled()
+  let index = await h.call('thread-2', 'orchestrator_read', { resource: anchor.history.read, limit: 2 })
+  expect(index).toMatchObject({ coverage: 'source_thread_history', pages_read: 1, source_complete: false,
+    refresh_resource: anchor.history.read, order: 'source_page_time_desc', next_offset: 2, next_resource: null })
+  expect(index.items[0]).toMatchObject({ id: 'remote-8', preview: expect.stringContaining('Latest correction:') })
+  expect(index.resource).not.toBe(anchor.history.read)
+  const indexed: string[] = []
+  for (;;) {
+    expect(index.items.length).toBeLessThanOrEqual(2)
+    for (const item of index.items) { expect(item.preview.length).toBeLessThanOrEqual(320); indexed.push(item.id) }
+    expect(JSON.stringify(index)).not.toContain('UNRELATED_FULL_BODY_')
+    expect(JSON.stringify(index)).not.toContain('SOURCE_BODY_SENTINEL')
+    if (index.next_offset === null) break
+    index = await h.call('thread-2', 'orchestrator_read', { resource: index.resource, offset: index.next_offset, limit: 2 })
+  }
+  expect(indexed.slice().sort()).toEqual(recent.map(item => item.id).sort())
+  expect(index.next_resource).toEqual(expect.any(String))
+  const older = await h.call('thread-2', 'orchestrator_read', { resource: index.next_resource })
+  expect(older).toMatchObject({ source_complete: true, next_offset: null, next_resource: null,
+    items: [{ id: earlier.id, participant: 'agent', chars: original.length }] })
+  expect(older.items[0].preview.length).toBe(320)
+  let page = await h.call('thread-2', 'orchestrator_read', { resource: older.items[0].read, limit: 701 })
+  let full = page.text
+  while (page.next_offset !== null) {
+    page = await h.call('thread-2', 'orchestrator_read', { resource: page.resource, offset: page.next_offset, limit: 701 })
+    full += page.text
+  }
+  expect(full).toBe(original)
+  expect(h.host.store.triggers.get(earlier.id)).toBeUndefined()
+  expect(h.host.store.read.recentTriggers(0, 50).map(item => item.id)).toEqual([request.id])
+  expect(h.rpc.calls.filter(call => call.method === 'thread/start')).toHaveLength(2)
+  expect(h.host.store.tickets.open()).toHaveLength(1)
+  expect(JSON.stringify(h.rpc.calls.filter(call => call.method === 'thread/start')[1]!.params.dynamicTools)).toBe(catalog)
+  expect(catalog).not.toMatch(/source-(?:thread|message)\//)
+  // Retaining one delivered origin message does not grant continued access to its whole conversation.
+  h.host.store.threads.save({ ...h.host.store.threads.get('chat:dm')!, subscriptions: [] })
+  expect(await h.call('thread-2', 'orchestrator_read', { resource: `trigger/${request.id}` })).toMatchObject({ text: request.text })
+  const beforeDenied = readThread.mock.calls.length
+  for (const resource of [anchor.history.read, older.items[0].read]) {
+    const denied = h.rpc.call('thread-2', 'orchestrator_read', { resource })
+    await vi.waitFor(() => expect(h.rpc.replies.has(denied)).toBe(true))
+    expect(h.rpc.replies.get(denied).success).toBe(false)
+  }
+  expect(readThread).toHaveBeenCalledTimes(beforeDenied)
 })
 
 it.each(['outside-ticket', 'no-source-mapping'] as const)('does not inject reply-parent text for %s', async reason => {

@@ -18,7 +18,7 @@ afterEach(() => { for (const dispose of cleanup.splice(0)) dispose() })
 const parent = (text = 'The earlier answer'): ContextMessage => ({ id: 'm-parent', from: 'employee', at: '2026-01-01T00:00:00Z', text, bot: true, participant: 'agent' })
 const part = (text = 'The earlier answer'): ContextPart => ({ messages: [parent(text)], status: 'parent_found', body: { complete: true } })
 const empty = (next?: string): ContextPart => ({ messages: [], ...(next ? { next } : {}), status: 'parent_not_in_window', body: { complete: !next } })
-const resource = (id: string, cursor?: string) => `source-parent/${encodeURIComponent(id)}${cursor === undefined ? '' : `/${encodeURIComponent(cursor)}`}`
+const resource = (id: string) => `source-parent/${encodeURIComponent(id)}`
 function fixture(handler: (cursor: string | undefined) => Promise<ContextPart> | ContextPart = () => part(), cacheChars = 4_000_000) {
   const directory = mkdtempSync(join(tmpdir(), 'superagent-parent-')), store = new Store(join(directory, 'store.sqlite'))
   cleanup.push(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
@@ -64,7 +64,7 @@ it('finds an unstored own reply in three local pages and returns only its origin
   expect(f.sourceRead.mock.calls.map(call => call[3])).toEqual([undefined, 'older/1', 'older/2'])
   let body = first.text, offset = first.next_offset
   while (offset !== null) {
-    const page = await f.read({ offset, limit: 701 }); body += page.text; offset = page.next_offset
+    const page = await f.read({ resource: first.resource, offset, limit: 701 }); body += page.text; offset = page.next_offset
     expect(page.pages_read).toBe(1)
   }
   expect(JSON.parse(body)).toMatchObject({ status: 'found', messages: [{ text: original, participant: 'agent', from: 'employee' }] })
@@ -76,9 +76,9 @@ it('finds an unstored own reply in three local pages and returns only its origin
 it('caps each tool read at four Source pages and continues only an issued cursor on its original session', async () => {
   const f = fixture(cursor => cursor === 'p/5' ? part() : empty(`p/${cursor === undefined ? 1 : Number(cursor.slice(2)) + 1}`))
   const first = await f.read()
-  expect(first).toMatchObject({ pages_read: 4, next_resource: resource(f.trigger.id, 'p/4') })
+  expect(first).toMatchObject({ pages_read: 4, next_resource: `${first.resource}/${encodeURIComponent('p/4')}` })
   expect(JSON.parse(first.text)).toMatchObject({ status: 'partial', messages: [] })
-  await expect(f.read({ resource: resource(f.trigger.id, 'p/3') })).rejects.toThrow('restart')
+  await expect(f.read({ resource: `${first.resource}/${encodeURIComponent('p/3')}` })).rejects.toThrow('restart')
   await expect(f.read({ resource: first.next_resource!, sessionId: 'other-session' })).rejects.toThrow('restart')
   expect(f.sourceRead).toHaveBeenCalledTimes(4)
   const second = await f.read({ resource: first.next_resource! })
@@ -111,7 +111,7 @@ it.each(['revokeSource', 'disableSource', 'revokeTicket', 'unregister'] as const
   const f = fixture(() => part('Original text '.repeat(700)))
   const first = await f.read(); expect(first.next_offset).not.toBeNull()
   f[action]()
-  await expect(f.read({ offset: first.next_offset! })).rejects.toThrow()
+  await expect(f.read({ resource: first.resource, offset: first.next_offset! })).rejects.toThrow()
 })
 
 it('rechecks the ticket and stored parent after an awaited Source read', async () => {
@@ -129,18 +129,18 @@ it('requires a restart if the parent content or next cursor changed during text 
   let text = 'Original '.repeat(700)
   const f = fixture(() => part(text)), first = await f.read()
   text += 'changed'
-  await expect(f.read({ offset: first.next_offset! })).rejects.toThrow('restart')
+  await expect(f.read({ resource: first.resource, offset: first.next_offset! })).rejects.toThrow('restart')
   expect(JSON.parse((await f.read({ limit: 8000 })).text).messages[0].text).toBe(text)
   let tail = 'p4'
   const g = fixture(cursor => cursor === undefined ? empty('p1') : cursor === 'p1' ? empty('p2') : cursor === 'p2' ? empty('p3') : empty(tail))
   const partial = await g.read({ limit: 5 }); tail = 'changed-cursor'
-  await expect(g.read({ offset: partial.next_offset! })).rejects.toThrow('restart')
+  await expect(g.read({ resource: partial.resource, offset: partial.next_offset! })).rejects.toThrow('restart')
 })
 
 it('rejects changed trigger identity, aborted reads and a superseded in-flight reader', async () => {
   const f = fixture(() => part('Long '.repeat(1000))), first = await f.read()
   f.store.triggers.save({ ...f.trigger, meta: { parent: 'another-parent' } })
-  await expect(f.read({ offset: first.next_offset! })).rejects.toThrow('restart')
+  await expect(f.read({ resource: first.resource, offset: first.next_offset! })).rejects.toThrow('restart')
   const signal = AbortSignal.abort(); await expect(f.read({ signal })).rejects.toThrow()
   const hold = deferred<ContextPart>(), g = fixture(() => hold.promise)
   const pending = g.read(), rejected = expect(pending).rejects.toThrow('restart')
@@ -153,12 +153,13 @@ it('rejects changed trigger identity, aborted reads and a superseded in-flight r
 it('bounds readers globally to 64 entries and fails closed when a page snapshot was evicted', async () => {
   const f = fixture(() => part('Long '.repeat(1000)))
   const first = await f.read({ sessionId: 'session-0' })
-  for (let i = 1; i <= 64; i++) await f.read({ sessionId: `session-${i}` })
-  await expect(f.read({ sessionId: 'session-0', offset: first.next_offset! })).rejects.toThrow('restart')
-  expect((await f.read({ sessionId: 'session-64', offset: first.next_offset! })).text).toBeTruthy()
+  let last = first
+  for (let i = 1; i <= 64; i++) last = await f.read({ sessionId: `session-${i}` })
+  await expect(f.read({ resource: first.resource, sessionId: 'session-0', offset: first.next_offset! })).rejects.toThrow('restart')
+  expect((await f.read({ resource: last.resource, sessionId: 'session-64', offset: last.next_offset! })).text).toBeTruthy()
   const g = fixture(() => part('Long '.repeat(1000)), 20), page = await g.read()
   g.pages.set('other-resource', 'new resource')
-  await expect(g.read({ offset: page.next_offset! })).rejects.toThrow('restart')
+  await expect(g.read({ resource: page.resource, offset: page.next_offset! })).rejects.toThrow('restart')
 })
 
 it('rejects cursor cycles within and across bounded tool reads', async () => {
@@ -187,4 +188,20 @@ it('rejects malformed resources and pages without issuing a Source read', async 
   }
   for (const offset of [-1, 0.5]) await expect(f.read({ offset })).rejects.toThrow('text page')
   expect(f.sourceRead).not.toHaveBeenCalled()
+})
+
+it('keeps an old completed text page from continuing into a refreshed snapshot', async () => {
+  let text = 'A'.repeat(9000)
+  const f = fixture(() => part(text)), old = await f.read()
+  expect(old.resource).toMatch(new RegExp(`^${resource(f.trigger.id)}/[a-f0-9]{16}$`))
+  text = 'B'.repeat(9000)
+  const fresh = await f.read()
+  expect(fresh.resource).not.toBe(old.resource)
+  const calls = f.sourceRead.mock.calls.length
+  await expect(f.read({ resource: old.resource, offset: old.next_offset! })).rejects.toThrow('restart')
+  await expect(f.read({ offset: old.next_offset! })).rejects.toThrow('snapshot resource')
+  expect(f.sourceRead).toHaveBeenCalledTimes(calls)
+  expect((await f.read({ resource: fresh.resource, offset: fresh.next_offset! })).text).toMatch(/^BBBB/)
+  // Retrying the canonical first page validates that snapshot instead of refreshing it again.
+  expect(await f.read({ resource: fresh.resource })).toEqual({ ...fresh, pages_read: 1 })
 })

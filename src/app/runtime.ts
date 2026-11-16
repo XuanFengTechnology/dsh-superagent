@@ -31,8 +31,9 @@ import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
-import { candidateCard, repliedTo, replyContext, sourceLink, type LinkHost } from './links.ts'
+import { candidateCard, repliedTo, replyContext, historyContext, sourceLink, type LinkHost } from './links.ts'
 import { SourceParentReads } from './source-parent.ts'
+import { SourceHistoryReads } from './source-history.ts'
 import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
@@ -167,6 +168,8 @@ export class Runtime extends Service implements SourceHost {
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link,
         repliedTo: (trigger, ticket) => repliedTo({ store, sources }, trigger, ticket),
         replyContext: (trigger, ticket) => replyContext({ store, sources }, trigger, ticket),
+        historyContext: (trigger, ticket) => historyContext({ store, sources }, trigger, ticket),
+        sourceHistory: new SourceHistoryReads({ store, sources, commands }),
         sourceParent: new SourceParentReads({ store, sources, commands, pages }), runtimeResources: {
           transcript: async id => {
             const ticket = store.tickets.get(id.slice('worker-'.length))

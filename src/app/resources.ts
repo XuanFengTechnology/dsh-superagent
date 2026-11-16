@@ -20,6 +20,7 @@ import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
 import type { SourceParentReads } from './source-parent.ts'
+import type { SourceHistoryReads } from './source-history.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
@@ -74,6 +75,8 @@ export interface ResourceHost {
   repliedTo?(trigger: Trigger, ticket?: Ticket): Trigger | undefined
   replyContext?(trigger: Trigger, ticket?: Ticket): string | undefined
   sourceParent?: Pick<SourceParentReads, 'read'>
+  historyContext?(trigger: Trigger, ticket?: Ticket): string | undefined
+  sourceHistory?: Pick<SourceHistoryReads, 'read'>
 }
 export interface MainResourceHost extends ResourceHost {
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
@@ -151,6 +154,10 @@ async function models(host: ResourceHost) {
 }
 
 const ROUTES: readonly Route[] = [
+  ...['source-thread/', 'source-message/'].map(name => [name, (read: Read) => {
+    if (!read.host.sourceHistory) throw new Error('Source history reads are unavailable')
+    return read.host.sourceHistory.read(read)
+  }] as const),
   ['source-parent/', read => {
     if (!read.host.sourceParent) throw new Error('Source parent reads are unavailable')
     return read.host.sourceParent.read(read)
@@ -174,7 +181,13 @@ const ROUTES: readonly Route[] = [
     const thread = readableThread(read, rest)
     const { store } = host
     const { read: _read, tickets: ids, ...card } = threadCard(thread, threadTitle(store, thread))
-    const page = { ...list(read, (offset, count) => store.read.threadPage(thread.key, offset, count).map(triggerLine)), search: searchEntry(thread.key) }
+    let history: string | undefined
+    const ticket = ticketId ? store.tickets.get(ticketId) : undefined
+    for (const anchor of store.read.threadPage(thread.key, 0, 20)) {
+      if (anchor.threads[0] && threadKey(anchor.threads[0]) === thread.key && (history = host.historyContext?.(anchor, ticket))) break
+    }
+    const page = { ...list(read, (offset, count) => store.read.threadPage(thread.key, offset, count).map(triggerLine)), search: searchEntry(thread.key),
+      ...history ? { history: { read: history, coverage: 'source_thread_history' } } : {} }
     // Worker sessions cannot inspect other tickets or decisions on a shared thread.
     if (ticketId) return { ...card, ...page }
     const tickets = ids.flatMap(id => { const found = store.tickets.get(id); return found ? [ticketCard(found)] : [] })
@@ -277,11 +290,13 @@ const ROUTES: readonly Route[] = [
     const { preview: _preview, chars: _chars, read: _read, ...card } = triggerCard(found, visible)
     const repliedTo = shown(host.repliedTo?.(found, ticket))
     const replyContext = !repliedTo && host.replyContext?.(found, ticket)
+    const history = host.historyContext?.(found, ticket)
     const neighbours = host.store.read.neighbours(threadKey(found.threads[0]!), found.at, found.id)
     const around = { before: shown(neighbours.before), after: shown(neighbours.after) }
     return { ...card, ...link, acknowledgement: host.store.replyStatus(key('ack', found.id)) ?? 'not_requested',
       ...(ref ? { context: feishuReferences(ref) } : {}),
       ...(offset === 0 ? {
+        ...history ? { history: { read: history, coverage: 'source_thread_history' } } : {},
         ...repliedTo ? { replied_to: triggerLine(repliedTo) } : replyContext ? { replied_to: { status: 'not_stored', read: replyContext } } : {},
         around: { ...around.before ? { before: triggerLine(around.before) } : {}, ...around.after ? { after: triggerLine(around.after) } : {} },
       } : {}),

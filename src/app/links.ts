@@ -60,6 +60,18 @@ export function replyContext({ store, sources }: { store: Pick<Store, 'triggers'
   if (ticket && (!current || !readableTrigger(store, current, trigger))) return undefined
   return sources.threadContext(trigger) ? `source-parent/${encodeURIComponent(trigger.id)}` : undefined
 }
+/** Discover full Source-thread navigation only while the worker still has access to that conversation. */
+export function historyContext({ store, sources }: { store: Pick<Store, 'triggers' | 'threads' | 'tickets'>;
+  sources: Pick<SourceRegistry, 'threadContext'> }, trigger: Trigger, ticket?: Ticket): string | undefined {
+  const primary = trigger.threads[0]
+  if (!primary) return undefined
+  if (ticket) {
+    const current = store.tickets.get(ticket.id), key = threadKey(primary)
+    if (!current || !readableTrigger(store, current, trigger)
+      || !(store.threads.get(key)?.subscriptions.includes(current.id) || current.follows?.some(follow => follow.thread === key))) return undefined
+  }
+  return sources.threadContext(trigger) ? `source-thread/${encodeURIComponent(trigger.id)}` : undefined
+}
 /** Finds tickets subscribed to threads referenced in `trigger.text` (such as `#12` or URLs) that are not already in `known`. */
 function referencedTickets(host: LinkHost, trigger: Trigger, known: readonly Ticket[]): Ticket[] {
   const threads = (trigger.text.match(/#\d+|https?:\/\/[^\s)>\]]+/g) ?? []).flatMap(reference => host.sources.find(reference).threads)

@@ -497,6 +497,40 @@ it('rechecks parent and neighbour scope after an asynchronous source-link lookup
   } finally { release(); link.mockRestore() }
 })
 
+it('lets a DSH worker browse Source history and open an unstored sent message without expanding a lone trigger grant', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot Continue the plan'))
+  const oldText = 'Earlier sent proposal. '.repeat(500)
+  const sourceRead = vi.fn(async () => ({ messages: [
+    { id: 'own-old-message', from: 'employee', at: '2026-01-01', text: oldText, bot: true as const, participant: 'agent' as const },
+    { id: 'new-correction', from: 'person', at: '2026-01-02', text: 'Use the corrected deadline.' },
+  ], initialWindow: true, body: { complete: false, private_extra: 'do not expose' } }))
+  h.runtime.sources.register({ kind: 'history', title: { en: 'History', zh: '历史' }, description: { en: 'Test', zh: '测试' },
+    schema: z.object({}), fields: [], health: [], threadContext: { messageId: item => item.id, read: sourceRead } })
+  const ref = { source: 'history', id: 'dm' }, key = 'history:dm'
+  const anchor = { ...feishu('2', 'Continue the previous plan.'), id: 'history-anchor', source: 'history', threads: [ref] }
+  h.runtime.store.triggers.save(anchor)
+  h.runtime.store.threads.save({ key, ref, createdAt: '', subscriptions: [ticket.id], correlated: [], pending: [], meta: {} })
+  const worker = (resource: string, extra = {}) => h.runTool(sessionId, 'orchestrator_read', { resource, ...extra })
+  const thread = await worker(`thread/${key}`) as { history: { read: string; coverage: string } }
+  expect(thread.history).toEqual({ read: 'source-thread/history-anchor', coverage: 'source_thread_history' })
+  expect(sourceRead).not.toHaveBeenCalled()
+  const index = await worker(thread.history.read) as { items: { id: string; preview: string; read: string }[] }
+  expect(index.items.map(item => item.id)).toEqual(['new-correction', 'own-old-message'])
+  const own = index.items.find(item => item.id === 'own-old-message')!
+  expect(own.preview.length).toBeLessThanOrEqual(320)
+  expect(JSON.stringify(index)).not.toContain('do not expose')
+  const original = await worker(own.read, { limit: 701 }) as { text: string; next_offset: number }
+  expect(original.text).toBe(oldText.slice(0, 701))
+  expect(h.runtime.store.triggers.get('own-old-message')).toBeUndefined()
+  // Retaining a delivered trigger does not retain a grant to the whole Source conversation.
+  const current = h.runtime.store.tickets.get(ticket.id)!
+  h.runtime.store.tickets.save({ ...current, inputs: [...current.inputs, { id: 'history-input', kind: 'trigger', triggerId: anchor.id, at: anchor.at }] })
+  h.runtime.store.threads.save({ ...h.runtime.store.threads.get(key)!, subscriptions: [] })
+  expect(await worker(`trigger/${anchor.id}`)).not.toHaveProperty('history')
+  await expect(worker(own.read, { offset: original.next_offset })).rejects.toThrow()
+  await expect(worker(thread.history.read)).rejects.toThrow()
+})
+
 const relaysOf = (kind: string) => h.relays(h.runtime.masterId).filter(item => item.kind === kind)
 const notices = () => h.agents.get(h.runtime.masterId)!.inject.mock.calls
   .map(([message]) => JSON.parse(message.content.map(block => block.type === 'text' ? block.text : '').join('')) as Record<string, unknown>)
