@@ -42,9 +42,9 @@ type AssessmentContext = Awaited<ReturnType<typeof admissionContext>>
 type ReadCache = {
   snapshots: Map<string, string>; images: Map<string, { id: string; text: string }>; messages: Map<string, string>; cursors: Set<string>
 }
-/** Per-evaluation state kept while an Eval runs: served reads cache, loaded thread context (or error), and any in-flight initial load. */
-interface EvalReads {
-  cache: ReadCache; sources: Map<string, TriggerContext | undefined>
+/** A trigger's reads within one Eval: source snapshot, scoped references, text pages and initial load. */
+interface TriggerReads {
+  cache: ReadCache; source: TriggerContext | undefined
   context?: AssessmentContext; error?: string; loading?: Promise<void>
 }
 /** Message returned when assessing a Trigger whose Source provides no thread context. */
@@ -91,8 +91,8 @@ export type EvalRead = z.infer<typeof EvalReadSchema>
  * Depends on `SourceRegistry` (via `AssessorHost`) for source-specific thread context and on `Sessions` for deduplicated candidate delivery; the main Session's `orchestrator_eval*` tools call `context`, `read`, and `decide`.
  */
 export class MasterAssessor implements Assessor {
-  /** Per-evaluation read caches and thread contexts, keyed by `evalId`. */
-  private readonly evals = new Map<string, EvalReads>()
+  /** Each Eval may contain several triggers with different parents, windows and cursors. Keep their reads isolated. */
+  private readonly evals = new Map<string, Map<string, TriggerReads>>()
   private readonly controller = new AbortController()
   /** Registers the handler that relays each Eval's candidate card, which a link lookup may delay for seconds. */
   constructor(private readonly host: AssessorHost) {
@@ -118,25 +118,25 @@ export class MasterAssessor implements Assessor {
     const trigger = candidate.triggers.find(item => item.id === triggerId)!
     return { candidate, trigger }
   }
-  /** Returns or initializes the read cache for `evalId`, seeded with the trigger's own message and image references; throws if `evalId` has finished. */
-  private reads(evalId: string, trigger: Trigger): EvalReads {
-    let reads = this.evals.get(evalId)
+  /** Returns one trigger's cache within an Eval, seeded with its own original and image references. */
+  private reads(evalId: string, trigger: Trigger): TriggerReads {
+    let evaluation = this.evals.get(evalId)
+    let reads = evaluation?.get(trigger.id)
     if (!reads) {
       // Reject reads after the evaluation ends so completed evaluations do not retain cached state.
       if (!this.live(evalId, trigger)) throw new Error(FINISHED)
       const context = this.host.threadContext(trigger)
       const messages = new Map([[context?.messageId ?? '', trigger.text]])
-      reads = { cache: { snapshots: new Map(), images: new Map(), messages, cursors: new Set() }, sources: new Map([[trigger.id, context]]) }
-      this.evals.set(evalId, reads)
+      reads = { cache: { snapshots: new Map(), images: new Map(), messages, cursors: new Set() }, source: context }
+      if (!evaluation) { evaluation = new Map(); this.evals.set(evalId, evaluation) }
+      evaluation.set(trigger.id, reads)
       this.imageReferences(context, trigger, trigger.text, context?.messageId ?? '', reads.cache)
     }
     return reads
   }
   /** Keep one reader identity per trigger/evaluation so a Source can freeze its history snapshot, not its permissions. */
   private source(evalId: string, trigger: Trigger): TriggerContext | undefined {
-    const { sources } = this.reads(evalId, trigger)
-    if (!sources.has(trigger.id)) sources.set(trigger.id, this.host.threadContext(trigger))
-    return sources.get(trigger.id)
+    return this.reads(evalId, trigger).source
   }
   private imageReferences(context: TriggerContext | undefined, trigger: Trigger, text: string, messageId: string, cache: ReadCache) {
     return (context?.images(text) ?? []).map(imageKey => {
@@ -145,7 +145,7 @@ export class MasterAssessor implements Assessor {
       return { message_id: messageId, image_key: imageKey, read: { trigger_id: trigger.id, resource: 'image', image_id: imageId } }
     })
   }
-  /** Loads and caches the initial bounded thread window once per evaluation (including after a host restart). */
+  /** Loads and caches this trigger's initial bounded window once within an evaluation (including after a host restart). */
   private async seed(evalId: string, trigger: Trigger, caller?: AbortSignal): Promise<void> {
     caller?.throwIfAborted()
     const reads = this.reads(evalId, trigger)
@@ -155,7 +155,7 @@ export class MasterAssessor implements Assessor {
     let loading = reads.loading
     if (!loading) {
       // Guard against concurrent completion or replacement while async context loading is running.
-      const current = () => this.evals.get(evalId)?.loading === loading
+      const current = () => this.evals.get(evalId)?.get(trigger.id)?.loading === loading
       // Defer start until `reads.loading` is assigned below so `current()` holds from the first step.
       loading = Promise.resolve().then(async () => {
         try {
@@ -191,7 +191,7 @@ export class MasterAssessor implements Assessor {
   async context(triggerId: string, signal?: AbortSignal) {
     const { candidate, trigger } = this.evalFor(triggerId)
     await this.seed(candidate.evalId, trigger, signal)
-    const { context, error } = this.evals.get(candidate.evalId) ?? {}
+    const { context, error } = this.reads(candidate.evalId, trigger)
     const source = this.source(candidate.evalId, trigger)
     const images = (text: string) => source?.images(text) ?? []
     const imageIds = (id: string, text: string) => { const keys = images(text); return keys.length

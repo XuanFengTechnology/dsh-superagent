@@ -317,6 +317,80 @@ it('reads a thread by the key cards show: its label, tickets, latest decisions a
   await expect(h.runTool(sessionId, 'orchestrator_read', { resource: 'thread/feishu:oc_other:om_5' })).rejects.toThrow('Unknown or inaccessible thread')
 })
 
+type SearchPage = { items: { trigger_id: string; text: string; offset: number; match_offset: number; read: string }[]; next_resource: string | null }
+const threadSearch = (key: string, query: string) => `thread-search/${encodeURIComponent(key)}/${encodeURIComponent(query)}`
+
+it('discovers literal thread search without changing the tool schema and locates a buried match in its exact original', async () => {
+  const { sessionId } = await h.acceptedTicket(feishu('1', '@bot Find the earlier agreement'))
+  const key = `feishu:${CHAT}:om_1`, literal = 'Cost_%\\ PATH/限额'
+  const body = `İ${'前'.repeat(1500)}${literal}${'后'.repeat(1500)}`
+  const found = { ...feishu('2', body, { root_id: 'om_1' }), human: false, participant: 'agent' as const }
+  h.runtime.store.triggers.save(found)
+  h.runtime.store.triggers.save(feishu('3', 'CostANYX\\ PATH/限额', { root_id: 'om_1' }))
+  h.runtime.store.triggers.save(feishu('4', literal, { chat_id: 'oc_elsewhere' }))
+  const worker = (resource: string, page: { offset?: number; limit?: number } = {}) => h.runTool(sessionId, 'orchestrator_read', { resource, ...page })
+  expect(await worker(`thread/${key}`)).toMatchObject({ search: { resource_template: `thread-search/${encodeURIComponent(key)}/{query}`,
+    query_encoding: 'encodeURIComponent', default_limit: 8, max_limit: 20, max_query_chars: 200, coverage: 'stored_received_messages' } })
+  const result = await worker(threadSearch(key, literal.toLowerCase())) as SearchPage
+  expect(result).toMatchObject({ thread: key, coverage: 'stored_received_messages', order: 'arrival_desc', recent_thread: `thread/${key}`,
+    items: [{ trigger_id: found.id, human: false, participant: 'agent', match_offset: body.indexOf(literal) }], next_resource: null })
+  const hit = result.items[0]!
+  expect(hit.text).toContain(literal)
+  expect(hit.text.length).toBeLessThanOrEqual(320)
+  expect(hit.text).toBe(body.slice(hit.offset, hit.offset + 320))
+  expect(await worker(hit.read, { offset: hit.offset, limit: 320 })).toMatchObject({ text: hit.text })
+  expect(JSON.stringify(h.tools.get(sessionId)!.get('orchestrator_read'))).not.toContain('thread-search')
+  expect(RESOURCES.some(resource => resource.name.startsWith('thread-search'))).toBe(false)
+})
+
+it('keeps thread search cursors stable across later arrivals, backdated messages and timestamp updates', async () => {
+  const { trigger } = await h.acceptedTicket(feishu('1', '@bot Search the agreement'))
+  const key = `feishu:${CHAT}:om_1`
+  const messages = [2, 3, 4].map(n => feishu(String(n), `agreement ${n}`, { root_id: 'om_1' }))
+  for (const item of messages) h.runtime.store.triggers.save(item)
+  const first = await read(threadSearch(key, 'agreement'), { limit: 1 }) as SearchPage
+  expect(first.items.map(item => item.trigger_id)).toEqual([messages[2]!.id])
+  h.runtime.store.triggers.save({ ...messages[1]!, at: '2099-01-01T00:00:00.000Z' })
+  const late = { ...feishu('5', 'agreement arrived late', { root_id: 'om_1' }), at: '2000-01-01T00:00:00.000Z' }
+  h.runtime.store.triggers.save(late)
+  const rest = await read(first.next_resource!, { limit: 20 }) as SearchPage
+  expect(rest.items.map(item => item.trigger_id)).toEqual([messages[1]!.id, messages[0]!.id, trigger.id])
+  expect(rest.next_resource).toBeNull()
+  const fresh = await read(threadSearch(key, 'agreement'), { limit: 1 }) as SearchPage
+  expect(fresh.items.map(item => item.trigger_id)).toEqual([late.id])
+})
+
+it('checks current thread subscriptions and follows again for every search cursor', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot agreement'))
+  const key = `feishu:${CHAT}:om_1`
+  h.runtime.store.triggers.save(feishu('2', 'agreement next', { root_id: 'om_1' }))
+  const worker = (resource: string) => h.runTool(sessionId, 'orchestrator_read', { resource, limit: 1 })
+  const first = await worker(threadSearch(key, 'agreement')) as SearchPage
+  const thread = h.runtime.store.threads.get(key)!
+  h.runtime.store.threads.save({ ...thread, subscriptions: [] })
+  await expect(worker(first.next_resource!)).rejects.toThrow('Unknown or inaccessible thread')
+  h.runtime.store.tickets.save({ ...h.runtime.store.tickets.get(ticket.id)!, follows: [{ thread: key, own: false }] })
+  expect(await worker(first.next_resource!)).toMatchObject({ items: [{ trigger_id: ticket.origin.triggerId }] })
+  h.runtime.store.tickets.save({ ...h.runtime.store.tickets.get(ticket.id)!, follows: [] })
+  await expect(worker(first.next_resource!)).rejects.toThrow('Unknown or inaccessible thread')
+  await expect(worker(threadSearch('feishu:oc_other:om_2', 'agreement'))).rejects.toThrow('Unknown or inaccessible thread')
+})
+
+it('bounds thread search output and rejects malformed queries, cursors and offset pagination', async () => {
+  await h.acceptedTicket(feishu('1', '@bot Start'))
+  const key = `feishu:${CHAT}:om_1`, resource = threadSearch(key, 'needle')
+  for (let n = 2; n < 27; n++) h.runtime.store.triggers.save(feishu(String(n), 'needle', { root_id: 'om_1' }))
+  expect(await read(resource)).toMatchObject({ items: expect.objectContaining({ length: 8 }), next_resource: expect.any(String) })
+  expect(await read(resource, { limit: 8000 })).toMatchObject({ items: expect.objectContaining({ length: 20 }) })
+  expect(await read(threadSearch(key, 'missing'))).toMatchObject({ items: [], next_resource: null })
+  for (const query of ['', 'a'.repeat(201), 'needle\0']) await expect(read(threadSearch(key, query))).rejects.toThrow('Search query')
+  await expect(read(`thread-search/${encodeURIComponent(key)}/%XY`)).rejects.toThrow('Invalid thread search encoding')
+  for (const suffix of ['/1', '/2/3', '/1/0', '/2/-1', '/2/1/0', '/9007199254740992/1']) {
+    await expect(read(resource + suffix)).rejects.toThrow('Invalid thread search')
+  }
+  await expect(read(resource, { offset: 1 })).rejects.toThrow('next_resource')
+})
+
 it('reads a ticket with the ids it is tied to, its reports by assignment, and its assignments and inputs a page at a time, each by the name its line gives or by its id', async () => {
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const stored = h.runtime.store.tickets.get(ticket.id)!

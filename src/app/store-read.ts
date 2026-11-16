@@ -38,6 +38,18 @@ export function storeReads(db: DatabaseSync) {
   },
   threadPage: (threadKeyValue: string, offset: number, limit: number): Trigger[] => values(`SELECT t.value FROM trigger_thread x
     JOIN trigger t ON t.id = x.id WHERE x.thread = ? ORDER BY x.at DESC, t.rowid DESC LIMIT ? OFFSET ?`, threadKeyValue, limit, offset),
+  /** Literal text matches in arrival order. A rowid boundary excludes later arrivals; a cursor avoids timestamp/offset drift. */
+  threadSearch: (threadKeyValue: string, query: string, limit: number, page?: { anchor: number; before: number }):
+    { items: Trigger[]; anchor: number; next?: number } => {
+    const anchor = page?.anchor ?? Number(db.prepare('SELECT MAX(t.rowid) AS n FROM trigger_thread x JOIN trigger t ON t.id = x.id WHERE x.thread = ?').get(threadKeyValue)?.n ?? 0)
+    const pattern = `%${query.replace(/[\\%_]/g, match => `\\${match}`)}%`
+    const rows = db.prepare(`SELECT t.value, t.rowid AS arrival FROM trigger_thread x JOIN trigger t ON t.id = x.id
+      WHERE x.thread = ? AND t.rowid <= ? ${page ? 'AND t.rowid < ?' : ''}
+      AND json_extract(t.value, '$.text') LIKE ? ESCAPE '\\' ORDER BY t.rowid DESC LIMIT ?`)
+      .all(threadKeyValue, anchor, ...page ? [page.before] : [], pattern, limit + 1)
+    return { items: rows.slice(0, limit).map(row => JSON.parse(String(row.value)) as Trigger), anchor,
+      ...rows.length > limit ? { next: Number(rows[limit - 1]!.arrival) } : {} }
+  },
   /** Nearest non-CI triggers on a thread immediately before and after `(at, id)`. */
   neighbours: (threadKeyValue: string, at: string, id: string): { before?: Trigger; after?: Trigger } => {
     const nearest = (side: '<' | '>') => values<Trigger>(`SELECT t.value FROM trigger_thread x JOIN trigger t ON t.id = x.id

@@ -47,6 +47,18 @@ Thread-page reads also return a bounded excerpt index: at most 320 text characte
 
 These admission reads serve inferred/proactive assessments. Explicit direct requests use the existing routing/worker path; this index must not be described as a universal change to every private-chat input.
 
+Read state is isolated by both evaluation and trigger. A batch may contain multiple messages from the same conversation, each with a different Source snapshot or reply parent. Their loading state, errors, original text, images, allowed cursors and serialized result pages must not overwrite each other. Releasing the evaluation releases all of its trigger slots. This protects original-message fidelity without changing model instructions or tool definitions.
+
+## On-demand conversation search for workers
+
+Both DSH and Codex workers can discover a literal search resource by reading their existing `thread/<key>` resource through `orchestrator_read`. The new resource is described in that response rather than added to the static tool catalog, preserving existing native Codex tool-schema fingerprints. It also works for the main runtime. Recent-message navigation remains available alongside search.
+
+Search covers only locally stored received trigger text in the selected conversation. It is not a complete platform chat archive, an outgoing-message log, image recognition or semantic search. Missing evidence should be checked through the Source's existing history tools. A matching historical statement may have been superseded: use the returned original-message and recent-thread references to check later corrections, revocations and current task state before acting.
+
+Queries are literal, bounded to 200 characters, with SQL wildcard characters escaped; matching ignores ASCII case only. Results contain up to 320 characters around each match and exact UTF-16 original-text read offsets. Read an original at offset zero to obtain its neighbour references. The first page fixes an arrival-row boundary; subsequent pages use a row cursor so newly arriving messages, including backfilled older timestamps, do not shift the search page. This is not a frozen copy of mutable trigger text. Start a new search to include later arrivals. Every page rechecks the worker's current thread subscription/follow scope; search does not grant access to other conversations.
+
+Default pages return eight hits and accept at most twenty. Retrieving a small index and then the needed original can reduce tool-result input compared with paging a whole conversation, but adds a lookup call and does not shorten native retained history. Tool definitions and stable model prefixes are unchanged by this addition; actual cache hits, billed usage and comprehension still require production measurements.
+
 ## Codex runtime notice deltas
 
 Previously every native Codex turn appended all saved runtime notices to developer instructions, including notices already marked applied. Unique receipt names made this prefix grow with completed work. New submissions include only unapplied notices as a frozen state-data suffix of that input. The trusted prompt, remote instructions and access checks still refresh normally. Notice names and text reach the model; version hashes stay in the durable journal.

@@ -101,6 +101,27 @@ const trigger = (host: ResourceHost, id: string, ticketId?: string): Trigger => 
   if (ticketId && (!ticket || !readable(host, ticket, found))) throw new UserError('notReached')
   return found
 }
+/** Recheck current thread access on every page, including a search cursor issued before a subscription changed. */
+function readableThread({ host, ticketId }: Read, key: string) {
+  const thread = host.store.threads.get(key)
+  const ticket = ticketId ? host.store.tickets.get(ticketId) : undefined
+  if (!thread || (ticketId && !(thread.subscriptions.includes(ticketId) || ticket?.follows?.some(follow => follow.thread === key)))) {
+    throw new Error('Unknown or inaccessible thread')
+  }
+  return thread
+}
+const THREAD_SEARCH_LIMIT = 20, THREAD_SEARCH_QUERY = 200, THREAD_SEARCH_EXCERPT = 320
+const searchEntry = (key: string) => ({ resource_template: `thread-search/${encodeURIComponent(key)}/{query}`,
+  query_encoding: 'encodeURIComponent', default_limit: 8, max_limit: THREAD_SEARCH_LIMIT, max_query_chars: THREAD_SEARCH_QUERY,
+  coverage: 'stored_received_messages' })
+/** Match SQLite LIKE's ASCII case folding without changing the original UTF-16 character offsets. */
+const foldAscii = (value: string) => value.replace(/[A-Z]/g, char => char.toLowerCase())
+function searchLine(found: Trigger, query: string) {
+  const match = foldAscii(found.text).indexOf(foldAscii(query))
+  const offset = Math.max(0, match - 80)
+  const { preview: _preview, ...line } = triggerLine(found)
+  return { ...line, text: found.text.slice(offset, offset + THREAD_SEARCH_EXCERPT), offset, match_offset: match }
+}
 /** Fetch and cache a source resource on offset 0, serving subsequent offsets from the session cache. */
 async function sourcePage(read: Read, source: string, fetch: () => Promise<unknown>) {
   const { host, resource, offset, sessionId } = read
@@ -142,20 +163,33 @@ const ROUTES: readonly Route[] = [
   }],
   ['thread/', read => {
     const { host, rest, ticketId } = read
-    const thread = host.store.threads.get(rest)
-    const ticket = ticketId ? host.store.tickets.get(ticketId) : undefined
-    // Worker Sessions may only read threads their own ticket subscribes to or follows.
-    if (!thread || (ticketId && !(thread.subscriptions.includes(ticketId) || ticket?.follows?.some(follow => follow.thread === rest)))) {
-      throw new Error('Unknown or inaccessible thread')
-    }
+    const thread = readableThread(read, rest)
     const { store } = host
     const { read: _read, tickets: ids, ...card } = threadCard(thread, threadTitle(store, thread))
-    const page = list(read, (offset, count) => store.read.threadPage(thread.key, offset, count).map(triggerLine))
+    const page = { ...list(read, (offset, count) => store.read.threadPage(thread.key, offset, count).map(triggerLine)), search: searchEntry(thread.key) }
     // Worker sessions cannot inspect other tickets or decisions on a shared thread.
     if (ticketId) return { ...card, ...page }
     const tickets = ids.flatMap(id => { const found = store.tickets.get(id); return found ? [ticketCard(found)] : [] })
     const decisions = store.decisions.byThread(thread.key).slice(-THREAD_DECISIONS).reverse().map(decisionCard)
     return { ...card, tickets, decisions, ...page }
+  }],
+  ['thread-search/', read => {
+    if (read.offset !== 0) throw new Error('Thread searches use next_resource, not offset, to continue')
+    const parts = read.rest.split('/')
+    if (parts.length !== 2 && parts.length !== 4) throw new Error('Invalid thread search resource')
+    let key: string, query: string
+    try { key = decodeURIComponent(parts[0]!); query = decodeURIComponent(parts[1]!) }
+    catch { throw new Error('Invalid thread search encoding') }
+    if (!key || !query.length || query.length > THREAD_SEARCH_QUERY || query.includes('\0')) throw new Error('Search query must contain 1 to 200 characters without NUL')
+    const page = parts.length === 4 ? { anchor: Number(parts[2]), before: Number(parts[3]) } : undefined
+    if (page && (!parts.slice(2).every(part => /^(0|[1-9]\d*)$/.test(part)) || !Number.isSafeInteger(page.anchor)
+      || !Number.isSafeInteger(page.before) || page.before < 1 || page.before > page.anchor)) throw new Error('Invalid thread search cursor')
+    const thread = readableThread(read, key)
+    const found = read.host.store.read.threadSearch(thread.key, query, Math.min(read.limit ?? 8, THREAD_SEARCH_LIMIT), page)
+    return { thread: thread.key, query, coverage: 'stored_received_messages', order: 'arrival_desc', recent_thread: `thread/${thread.key}`,
+      notice: 'Search covers only locally stored received messages, not a complete chat archive or sent replies. Read originals at the returned offset; use offset 0 for neighbour references. Check recent_thread for later corrections. Pagination excludes later arrivals; stored messages may still be updated. Text offsets are UTF-16 characters; matching ignores ASCII case only.',
+      items: found.items.map(item => searchLine(item, query)),
+      next_resource: found.next === undefined ? null : `thread-search/${encodeURIComponent(thread.key)}/${encodeURIComponent(query)}/${found.anchor}/${found.next}` }
   }],
   ['decisions', read => list(read, (offset, count) => main(read).store.read.recentDecisions(offset, count).map(decisionCard))],
   ['decision/', read => {

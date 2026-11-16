@@ -75,6 +75,41 @@ it('uses the existing routing, report and reply tools for persistent main/worker
   expect(stored.origin.triggerId).toBe('original')
   expect(h.rpc.calls.filter(call => call.method === 'thread/start')).toHaveLength(2)
 })
+it('lets a private Codex worker discover scoped history search and read the original without changing its tools', async () => {
+  const h = await harness(), oldText = `${'Earlier discussion. '.repeat(350)}Use blueprint A/17 for the fixture. ${'Supporting detail. '.repeat(120)}`
+  h.host.store.triggers.save({ ...h.message('old-detail'), at: '2026-01-01T00:00:00.000Z', text: oldText })
+  for (let i = 0; i < 45; i++) h.host.store.triggers.save({ ...h.message(`history-${i}`),
+    at: new Date(Date.UTC(2026, 0, 2, 0, i)).toISOString(), text: `Unrelated discussion ${i}. ${'Background text. '.repeat(50)}` })
+  h.host.receive({ ...h.message('private-recall'), text: 'Please check the earlier blueprint detail before proceeding.' })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))
+  await h.call('thread-1', 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: 'private-recall',
+    title: 'Check the blueprint', worktree_name: 'blueprint', acknowledgement: 'Checking the original detail.' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(1))
+  const workerStart = h.rpc.calls.filter(call => call.method === 'thread/start')[1]!
+  const toolsBefore = JSON.stringify(workerStart.params.dynamicTools)
+  const recent = await h.call('thread-2', 'orchestrator_read', { resource: 'thread/chat:dm' })
+  expect(recent.items.map((item: { trigger_id: string }) => item.trigger_id)).not.toContain('old-detail')
+  expect(recent.search).toMatchObject({ query_encoding: 'encodeURIComponent', coverage: 'stored_received_messages' })
+  const resource = recent.search.resource_template.replace('{query}', encodeURIComponent('blueprint A/17'))
+  const result = await h.call('thread-2', 'orchestrator_read', { resource })
+  expect(result).toMatchObject({ coverage: 'stored_received_messages', recent_thread: 'thread/chat:dm',
+    items: [expect.objectContaining({ trigger_id: 'old-detail', read: 'trigger/old-detail' })] })
+  expect(result.items[0].text).toContain('blueprint A/17')
+  expect(result.items[0].text.length).toBeLessThanOrEqual(320)
+  const original = await h.call('thread-2', 'orchestrator_read', { resource: result.items[0].read, offset: result.items[0].offset })
+  expect(original.text).toBe(oldText.slice(result.items[0].offset, result.items[0].offset + 4000))
+  expect(original.text).toContain('blueprint A/17')
+  // A discoverable resource changes neither the persistent native thread nor its catalog.
+  expect(h.rpc.calls.filter(call => call.method === 'thread/start')).toHaveLength(2)
+  expect(JSON.stringify(workerStart.params.dynamicTools)).toBe(toolsBefore)
+  expect(toolsBefore).not.toContain('thread-search/')
+  const thread = h.host.store.threads.get('chat:dm')!
+  h.host.store.threads.save({ ...thread, subscriptions: [] })
+  const denied = h.rpc.call('thread-2', 'orchestrator_read', { resource })
+  await vi.waitFor(() => expect(h.rpc.replies.has(denied)).toBe(true))
+  expect(h.rpc.replies.get(denied).success).toBe(false)
+  expect(h.rpc.replies.get(denied).contentItems[0].text).toContain('Unknown or inaccessible thread')
+})
 it('delivers a verified result through the shared outbox and retains the original reply destination', async () => {
   const h = await harness(); h.host.receive(h.message('original'))
   await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))

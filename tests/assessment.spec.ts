@@ -131,6 +131,90 @@ it('keeps a source snapshot reader stable within an evaluation and renews it for
   expect(factory).toHaveBeenCalledTimes(2)
 })
 
+it('isolates windows, own originals, image references and allowed cursors for triggers in the same batch', async () => {
+  const a = { ...issue(1), text: 'A original [image]' }, b = { ...issue(2), threads: a.threads, text: 'B original [image]' }
+  const image = vi.fn(async (triggerId: string) => ({ triggerId }))
+  const factory = vi.fn((trigger: Trigger) => ({ messageId: `source-${trigger.id}`,
+    read: async () => ({ messages: [{ id: `neighbour-${trigger.id}`, from: 'bob', at: trigger.at, text: `Nearby ${trigger.id}` }],
+      body: {}, next: `older-${trigger.id}`, initialWindow: true }),
+    images: (text: string) => text.includes('[image]') ? ['photo'] : [], image: async () => image(trigger.id) }))
+  const s = setup('inferred', undefined, factory)
+  s.engine.receive(a); s.engine.receive(b); s.engine.evaluateDue()
+  expect(s.engine.candidate(a.id)!.evalId).toBe(s.engine.candidate(b.id)!.evalId)
+  for (const trigger of [a, b]) {
+    const context = await s.assessor.context(trigger.id, signal)
+    expect(context.thread).toMatchObject({ source_found: false, next_cursor: `older-${trigger.id}`,
+      messages: [{ id: `neighbour-${trigger.id}` }] })
+    expect(await s.tools.orchestrator_eval_read!({ trigger_id: trigger.id, resource: 'message' }, signal)).toMatchObject({ text: trigger.text })
+    expect(await s.tools.orchestrator_eval_read!({ trigger_id: trigger.id, resource: 'image', image_id: context.images![0] }, signal))
+      .toEqual({ triggerId: trigger.id })
+    await s.assessor.context(trigger.id, signal)
+  }
+  expect(factory).toHaveBeenCalledTimes(2)
+  expect(image).toHaveBeenCalledTimes(2)
+  await expect(s.tools.orchestrator_eval_read!({ trigger_id: b.id, resource: 'thread', cursor: `older-${a.id}` }, signal))
+    .rejects.toThrow('Unknown thread cursor')
+  await expect(s.tools.orchestrator_eval_read!({ trigger_id: b.id, resource: 'image', image_id: `source-${a.id}/photo` }, signal))
+    .rejects.toThrow('Unknown image reference')
+})
+
+it.each(['message', 'root', 'parent'] as const)('keeps interleaved %s text pages bound to their original trigger', async resource => {
+  const a = { ...issue(1), text: 'A'.repeat(9000) }, b = { ...issue(2), threads: a.threads, text: 'B'.repeat(9000) }
+  const s = setup('inferred', undefined, trigger => ({ messageId: trigger.id,
+    read: async () => ({ messages: [], body: { original: trigger.text }, initialWindow: true }),
+    images: () => [], image: async () => ({}) }))
+  s.engine.receive(a); s.engine.receive(b); s.engine.evaluateDue()
+  const read = (trigger_id: string, offset = 0) => s.tools.orchestrator_eval_read!({ trigger_id, resource, offset }, signal) as Promise<{
+    text: string; next_offset: number | null }>
+  const first = await read(a.id)
+  await read(b.id)
+  let full = first.text, offset = first.next_offset
+  while (offset !== null) {
+    const part = await read(a.id, offset)
+    full += part.text; offset = part.next_offset
+  }
+  expect(resource === 'message' ? full : JSON.parse(full).original).toBe(a.text)
+  // B's independent snapshot is still intact after all of A's continuation reads.
+  expect((await read(b.id, 4000)).text).toContain('B'.repeat(100))
+})
+
+it('does not let one batch trigger\'s delayed or failed initial read block another trigger', async () => {
+  const hold = deferred(), a = issue(1), b = { ...issue(2), threads: a.threads }
+  const factory = vi.fn((trigger: Trigger) => ({ messageId: trigger.id, read: async () => {
+    if (trigger.id === a.id) await hold.promise
+    return { messages: [{ id: trigger.id, from: 'bob', at: trigger.at, text: trigger.text }], body: {}, initialWindow: true }
+  }, images: () => [], image: async () => ({}) }))
+  const s = setup('inferred', undefined, factory)
+  s.engine.receive(a); s.engine.receive(b); s.engine.evaluateDue()
+  const pendingA = s.assessor.context(a.id, signal), pendingB = s.assessor.context(b.id, signal)
+  let finishedB = false
+  void pendingB.then(() => { finishedB = true })
+  try { await vi.waitFor(() => expect(finishedB).toBe(true)) }
+  finally { hold.reject(new Error('A history unavailable')) }
+  expect((await pendingA).thread).toMatchObject({ error: expect.stringContaining('A history unavailable') })
+  expect((await pendingB).thread).toMatchObject({ source_found: true, messages: [{ id: b.id, trigger: true }] })
+  expect((await s.assessor.context(b.id, signal)).thread).not.toHaveProperty('error')
+  expect(factory).toHaveBeenCalledTimes(2)
+})
+
+it('releases all trigger read slots and rejects late batch loads together', async () => {
+  const hold = deferred(), a = issue(1), b = { ...issue(2), threads: a.threads }
+  const started = vi.fn()
+  const s = setup('inferred', undefined, trigger => ({ messageId: trigger.id, read: async () => {
+    started(trigger.id); await hold.promise
+    return { messages: [], body: {}, initialWindow: true }
+  }, images: () => [], image: async () => ({}) }))
+  s.engine.receive(a); s.engine.receive(b); s.engine.evaluateDue()
+  const first = s.assessor.context(a.id, signal), second = s.assessor.context(b.id, signal)
+  const failures = [expect(first).rejects.toThrow('This assessment has finished'), expect(second).rejects.toThrow('This assessment has finished')]
+  await vi.waitFor(() => expect(started).toHaveBeenCalledTimes(2))
+  expect(s.size()).toBe(1)
+  s.engine.decide(a.id, { kind: 'ignore', reason: 'not a request' })
+  expect(s.size()).toBe(0)
+  hold.resolve(); await Promise.all(failures)
+  expect(s.size()).toBe(0)
+})
+
 it('routes an explicit candidate instead of assessing it: each eval tool names the routing tools', async () => {
   const s = setup('explicit')
   s.engine.receive(issue(1)); s.engine.evaluateDue()
