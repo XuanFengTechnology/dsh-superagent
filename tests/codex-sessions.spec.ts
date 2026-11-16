@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { z } from 'zod'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { CodexSessions, type CodexSessionOptions } from '../src/runtime/codex-sessions.ts'
 import type { RuntimeActivity, RuntimeEvent, RuntimeStore } from '../src/runtime/ports.ts'
@@ -308,7 +308,8 @@ it('imports completed native image bytes once and exposes verified task-local ar
     await vi.waitFor(() => expect(h.rpc.replies.get('artifacts')?.success).toBe(true))
     const artifact = JSON.parse(h.rpc.replies.get('artifacts').contentItems[0].text)[0].artifact
     expect(readFileSync(artifact.path)).toEqual(Buffer.from(png, 'base64'))
-    expect(artifact.path.startsWith(join(cwd, 'artifacts'))).toBe(true)
+    // macOS temporary directories may use /var aliases for their /private/var real path.
+    expect(dirname(artifact.path)).toBe(join(realpathSync(cwd), 'artifacts'))
     h.rpc.finish('thread-1', 'turn-1')
     expect(h.events.find(event => event.type === 'completed')?.artifacts?.[0]).toEqual(artifact)
     expect(JSON.stringify(h.data.get('runtime:codex:items:worker-a:turn-1'))).not.toContain(png)
