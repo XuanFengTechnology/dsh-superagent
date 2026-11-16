@@ -218,3 +218,39 @@ it('lets the main Session read on from the cursor its loaded window ends with, a
   const other = await s2.assessor.context('issue-3', signal) as { batch: Record<string, unknown>[] }
   expect(other.batch).toEqual([expect.objectContaining({ trigger_id: 'long', chars: long.text.length, read: 'trigger/long' })])
 })
+
+it('indexes long history pages without injecting every original and keeps exact text and image reads available', async () => {
+  const messages = Array.from({ length: 30 }, (_, i) => ({ id: `old-${i}`, from: 'bob', at: String(i), text: `${i}: ${'原始约定'.repeat(5000)}` }))
+  messages[29]!.text += ' [image:original]'
+  const image = vi.fn(async () => ({ original: true }))
+  const fetch = vi.fn(async (_commands: unknown, part: string) => ({ messages: part === 'parent' ? [messages[29]!] : messages,
+    body: { messages: part === 'parent' ? [messages[29]!] : messages, status: 'recent_window' }, initialWindow: true }))
+  const s = setup('inferred', undefined, () => ({ messageId: 'issue-1', read: fetch,
+    images: text => text.includes('[image:original]') ? ['original'] : [], image }))
+  s.engine.receive(issue(1)); s.engine.evaluateDue()
+  const whole = async (args: Record<string, unknown>) => {
+    let text = '', offset: number | null = 0, calls = 0
+    do {
+      const page = await s.tools.orchestrator_eval_read!({ trigger_id: 'issue-1', ...args, offset }, signal) as { text: string; next_offset: number | null }
+      text += page.text; offset = page.next_offset; calls++
+    } while (offset !== null)
+    return { text, calls }
+  }
+  const index = await whole({ resource: 'thread' })
+  const result = JSON.parse(index.text)
+  expect(result.messages).toHaveLength(30)
+  expect(result.messages.reduce((n: number, m: { text: string }) => n + m.text.length, 0)).toBeLessThanOrEqual(6000)
+  expect(result.messages[29]).toMatchObject({ id: 'old-29', chars: messages[29]!.text.length,
+    read: { trigger_id: 'issue-1', resource: 'message', message_id: 'old-29' } })
+  // A synthetic 600k-character page takes only a few tool-result pages instead of >150; this is not a token/billing claim.
+  expect(index.calls).toBeLessThanOrEqual(4)
+  expect(index.text.length).toBeLessThan(JSON.stringify({ messages }).length / 30)
+  const fetched = fetch.mock.calls.length
+  expect((await whole(result.messages[29].read)).text).toBe(messages[29]!.text)
+  expect(fetch).toHaveBeenCalledTimes(fetched)
+  const ref = result.images.find((item: { message_id: string }) => item.message_id === 'old-29')
+  expect(await s.tools.orchestrator_eval_read!(ref.read, signal)).toEqual({ original: true })
+  expect(image).toHaveBeenCalledTimes(1)
+  // An explicit parent read still returns that original rather than an index excerpt.
+  expect(JSON.parse((await whole({ resource: 'parent' })).text).messages[0].text).toBe(messages[29]!.text)
+})

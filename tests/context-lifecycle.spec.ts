@@ -200,6 +200,125 @@ describe('main context lifecycle using the native Session surface', () => {
     const replacement = f.session.snapshotEvents().at(-1)!
     await expect(read({ event_seq: replacement.seq })).rejects.toThrow('Unknown original')
   })
+
+  it('finds old long-message details directly after replacement, preserving the transcript and exact read offsets', async () => {
+    const f = fixture()
+    const old = f.session.append('user/message', createUserMessage({ content: [{ type: 'text',
+      text: `${'prior discussion '.repeat(2000)}Version [A].* must wait for confirmation.` }], source: { kind: 'dsh-superagent', form: 'relay' } }), { surfaceOp: 'append' })
+    f.history(); await f.lifecycle.prepare(f.agent, 21, signal())
+    const original = f.session.snapshotEvents(), visible = f.session.deriveMessages()
+    const tool = f.lifecycle.readTool(f.agent)
+    const result = await tool.execute(tool.schema.parse({ query: 'version [a].*', max_chars: 180 }), signal()) as {
+      items: { seq: number; preview: string; match_offset: number; read: { event_seq: number; offset: number } }[]; complete: boolean }
+    // Filling the output budget may leave the older system marker unscanned.
+    expect(typeof result.complete).toBe('boolean')
+    expect(result.items).toHaveLength(1)
+    const match = result.items[0]!
+    expect(match.seq).toBe(old.seq)
+    expect(match.preview).toContain('Version [A].* must wait')
+    expect(match.match_offset).toBeGreaterThan(20000)
+    const detail = await tool.execute(tool.schema.parse({ ...match.read, max_chars: 180 }), signal()) as { text: string }
+    expect(detail.text).toBe(match.preview)
+    expect(f.session.snapshotEvents()).toEqual(original)
+    expect(f.session.deriveMessages()).toEqual(visible)
+    expect(f.steer).not.toHaveBeenCalled()
+    expect(tool.schema.safeParse({ query: 'version', event_seq: old.seq }).success).toBe(false)
+  })
+
+  it('bounds local search work, distinguishes incomplete empty results, and resumes without gaps or duplicate hits', async () => {
+    const f = fixture()
+    for (let n = 0; n < 2200; n++) f.session.append('user/message', createUserMessage({ source: { kind: 'user' },
+      content: [{ type: 'text', text: n < 3 ? `Unique keyword detail ${n}` : `Ordinary message ${n}` }] }), { surfaceOp: 'append' })
+    const tool = f.lifecycle.readTool(f.agent)
+    const read = async (args: unknown) => tool.execute(tool.schema.parse(args), signal()) as Promise<{
+      items: { seq: number; preview: string }[]; complete: boolean; next_before_seq: number | null; searched: { events: number } }>
+    const first = await read({ query: 'unique keyword' })
+    expect(first.items).toEqual([])
+    expect(first.complete).toBe(false)
+    expect(first.searched.events).toBe(2048)
+    expect(f.read.mock.calls.reduce((sum, [, count]) => sum + count, 0)).toBe(2048)
+    expect(first.next_before_seq).toBeGreaterThan(0)
+    const second = await read({ query: 'unique keyword', before_seq: first.next_before_seq, limit: 2 })
+    expect(second.items).toHaveLength(2)
+    expect(second.complete).toBe(false)
+    const third = await read({ query: 'unique keyword', before_seq: second.next_before_seq, limit: 2 })
+    expect(third.items).toHaveLength(1)
+    expect(third.complete).toBe(true)
+    expect(new Set([...second.items, ...third.items].map(item => item.seq)).size).toBe(3)
+    for (const query of ['', '   ', 'x'.repeat(201)]) expect(tool.schema.safeParse({ query }).success).toBe(false)
+  })
+
+  it('search excludes reasoning and replacement snapshots, honors cancellation, and stays within the owning main Session', async () => {
+    const f = fixture(); f.history(); await f.lifecycle.prepare(f.agent, 21, signal())
+    f.session.append('assistant/message', { turn: 21, step: 1, stream: [], message: createAssistantMessage({
+      source: { provider: 'test', model: 'model' }, content: [{ type: 'reasoning', text: 'ReasoningOnlyNeedle' }, { type: 'text', text: 'Public answer' }] }) }, { surfaceOp: 'append' })
+    const tool = f.lifecycle.readTool(f.agent)
+    for (const query of ['ReasoningOnlyNeedle', 'main_context_epoch']) {
+      expect(await tool.execute(tool.schema.parse({ query }), signal())).toMatchObject({ items: [], complete: true })
+    }
+    const abort = new AbortController()
+    f.read.mockImplementationOnce(async (offset, count) => { abort.abort(); return { events: f.session.snapshotEvents().slice(offset, offset + count) } })
+    await expect(tool.execute(tool.schema.parse({ query: 'request' }), abort.signal)).rejects.toThrow()
+    const worker = f.lifecycle.readTool({ ...f.agent, id: SessionId('worker') } as Agent)
+    await expect(worker.execute(worker.schema.parse({ query: 'request' }), signal())).rejects.toThrow('only available to the main Session')
+  })
+
+  it('matches quoted multiline original text at exact offsets without matching earlier recall calls or output', async () => {
+    const f = fixture(), phrase = 'Needle "quoted"\n尾巴'
+    const original = f.session.append('user/message', createUserMessage({ source: { kind: 'user' },
+      content: [{ type: 'text', text: `${'İ older '.repeat(1000)}${phrase} ${'continuation '.repeat(100)}` }] }), { surfaceOp: 'append' })
+    const own = ToolCallId('recall-call'), other = ToolCallId('business-call')
+    f.session.append('assistant/message', { turn: 1, step: 1, stream: [], message: createAssistantMessage({ source: { provider: 'test', model: 'model' }, content: [
+      { type: 'tool-call', id: own, name: 'orchestrator_context_read', arguments: JSON.stringify({ query: phrase }) },
+      { type: 'tool-call', id: other, name: 'read_business_note', arguments: '{}' }] }) }, { surfaceOp: 'append' })
+    const recall = f.session.append('tool/result', { turn: 1, step: 1, message: createToolResultMessage({ callId: own, isError: false,
+      content: [{ type: 'text', text: `Prior search output: ${phrase}` }] }) }, { surfaceOp: 'append' })
+    const business = f.session.append('tool/result', { turn: 1, step: 1, message: createToolResultMessage({ callId: other, isError: false,
+      content: [{ type: 'text', text: `Relevant business result: ${phrase}` }] }) }, { surfaceOp: 'append' })
+    const tool = f.lifecycle.readTool(f.agent)
+    const result = await tool.execute(tool.schema.parse({ query: phrase.toLowerCase() }), signal()) as {
+      items: { seq: number; preview: string; read: { event_seq: number; offset: number } }[] }
+    expect(result.items.map(item => item.seq)).toEqual([business.seq, original.seq])
+    for (const item of result.items) {
+      const exact = await tool.execute(tool.schema.parse({ ...item.read, max_chars: item.preview.length }), signal()) as { text: string }
+      expect(exact.text).toBe(item.preview)
+    }
+    // The full log remains readable even though recall output is excluded from search.
+    expect(await tool.execute(tool.schema.parse({ event_seq: recall.seq }), signal())).toMatchObject({ text: expect.stringContaining('Prior search output') })
+  })
+
+  it('marks unpaired tool results as unsearched and exposes only a bounded set of original-read examples', async () => {
+    const f = fixture()
+    for (let n = 0; n < 10; n++) f.session.append('tool/result', { turn: 1, step: 1,
+      message: createToolResultMessage({ callId: ToolCallId(`unpaired-${n}`), isError: false, content: [{ type: 'text', text: 'unique needle' }] }) }, { surfaceOp: 'append' })
+    const tool = f.lifecycle.readTool(f.agent)
+    const result = await tool.execute(tool.schema.parse({ query: 'needle' }), signal()) as {
+      items: unknown[]; complete: boolean; unresolved_results: { count: number; example_seqs: number[] } }
+    expect(result.items).toEqual([])
+    expect(result.complete).toBe(false)
+    expect(result.unresolved_results.count).toBe(10)
+    expect(result.unresolved_results.example_seqs).toHaveLength(3)
+  })
+
+  it('reduces model-visible history navigation on a synthetic old-detail lookup without claiming token or billing savings', async () => {
+    const f = fixture()
+    const original = f.session.append('user/message', createUserMessage({ source: { kind: 'dsh-superagent', form: 'relay' },
+      content: [{ type: 'text', text: 'Old acceptance detail: revision-unique-42 uses the blue button.' }] }), { surfaceOp: 'append' })
+    f.history(60)
+    const tool = f.lifecycle.readTool(f.agent)
+    const found = await tool.execute(tool.schema.parse({ query: 'revision-unique-42' }), signal()) as { items: { seq: number }[] }
+    expect(found.items.map(item => item.seq)).toEqual([original.seq])
+    let before: number | undefined, calls = 0, browsingChars = 0
+    while (true) {
+      const page = await tool.execute(tool.schema.parse({ before_seq: before }), signal()) as { items: { seq: number }[]; next_before_seq: number | null }
+      calls++; browsingChars += JSON.stringify(page).length
+      if (page.items.some(item => item.seq === original.seq)) break
+      if (page.next_before_seq === null) throw new Error('Original detail was lost')
+      before = page.next_before_seq
+    }
+    expect(calls).toBe(23)
+    expect(JSON.stringify(found).length).toBeLessThan(browsingChars / 20)
+  })
 })
 
 it('rebuilds pause and pending sends without changing receipts or treating them as requests', () => {

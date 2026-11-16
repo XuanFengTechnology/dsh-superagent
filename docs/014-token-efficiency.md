@@ -43,6 +43,20 @@ A Source may return `initialWindow: true` with a bounded recent first page. The 
 
 This reduces newly injected history while the model session remains append-only. It does not erase a long existing model prefix or guarantee lower charges. The optional capacity mechanism below is separate.
 
+Thread-page reads also return a bounded excerpt index: at most 320 text characters per message and 6000 across the page, with fair allocation, original message IDs, full lengths and scoped message-read references. Originals and image references stay in the evaluation cache. Root/parent reads retain their original behavior. Text offsets still page the exact serialized index; metadata is additional. A 30-message fixture with about 20k characters each requires at most four index-result pages rather than over 150 full-text pages; reading a selected message reconstructs its exact original text. This measures a synthetic retrieval workload, not tokens or billed savings.
+
+These admission reads serve inferred/proactive assessments. Explicit direct requests use the existing routing/worker path; this index must not be described as a universal change to every private-chat input.
+
+## Codex runtime notice deltas
+
+Previously every native Codex turn appended all saved runtime notices to developer instructions, including notices already marked applied. Unique receipt names made this prefix grow with completed work. New submissions include only unapplied notices as a frozen state-data suffix of that input. The trusted prompt, remote instructions and access checks still refresh normally. Notice names and text reach the model; version hashes stay in the durable journal.
+
+The delta is saved before submission and its matching versions are marked applied only after native acceptance is confirmed. An unknown result reconciles against the exact frozen input; a newer notice version remains pending. Inputs written before this change keep their original reconciliation text. Cancellation before submission consumes no notice. No native thread, original log or tool-schema fingerprint is replaced by this change.
+
+The 20-turn receipt fixture in `tests/codex-sessions.spec.ts` sends 109885 bytes of repeated notice text under the old scheme versus 13060 bytes of new notice suffixes, an 88.1% reduction in **newly submitted notice bytes**. Native retained history, other instructions, tool results and provider billing are outside this comparison. Cache hits and production savings still require actual measurements.
+
+Removing notices from the developer prefix may itself cause a one-time cache change when upgrading. Subsequent receipt deltas no longer rewrite that prefix. The change does not switch an employee's main runtime or migrate existing DSH tasks to Codex.
+
 ## Optional DSH main-history epochs
 
 `masterContextMaxChars` defaults to `0`, so this feature is disabled until an operator explicitly enables it. A capacity trial can start at `160000` serialized message characters, retaining `masterContextKeepTurns: 4`, with `masterContextMinTurns: 16` and `masterContextMinReductionPercent: 75`. The last two guards suppress frequent replacement and require a substantial size reduction; neither predicts future requests or establishes monetary savings. Characters include message metadata and are not provider tokens. Long recent turns or protected history can exceed the threshold; it is a high-water trigger, not a hard context limit.
@@ -54,3 +68,13 @@ The state index records pause, open ticket status and outstanding questions, the
 Within an epoch this feature leaves history append-only. It records `beforeChars`, `afterChars`, reduction percentage, retained turns, completed-turn interval and deferred reasons in a bounded diagnostic journal. The logged replacement is authoritative after a crash; replay reconstructs the same surface, while delivery deduplication reads the unchanged full log. `orchestrator_context_read` pages original entries by sequence and character offset. Set `include_usage: true` to read provider-reported input/cache-read/cache-write/output accounting by model, for both the full-log baseline and the current epoch, even when replacement is disabled. Missing cache counters, missing assistant usage and attempts without accounting remain explicitly distinguishable; no token counts or prices are inferred from text length. These counters are evidence, not a complete invoice reconciliation.
 
 A cache miss can cost much more than a hit, and replacement can make the next request more expensive. Sixteen **previously completed turns** is only a cooldown, not a promise of sixteen future requests; each turn can also issue several requests. Evaluate at least a complete epoch using actual cache hits/misses, output, failures, retries and history lookup costs before claiming savings. The arithmetic examples and their assumptions are in `docs/017-context-cost.md`. Disabling replacement again preserves the already committed log and epoch instead of silently restoring a large old context. No production migration or online savings is implied by the local tests.
+
+### Locate original main-session evidence
+
+`orchestrator_context_read` accepts an optional literal, case-insensitive `query` of at most 200 characters. It scans at most 2048 original events per call and returns short matching excerpts with exact `event_seq`/`offset` read references. Follow `next_before_seq` with the same query to continue. The search covers this main Session's transcript only, not all external chat archives; normal pagination remains available.
+
+The 2048-event limit applies to navigation/search. Explicit `include_usage: true` additionally reads the full log for accounting as before.
+
+Reasoning, replacement copies and the recall tool's own parameters/results are excluded from search. A tool result whose call origin is outside the scan window remains unsearched; the response reports the count, up to three example sequences, and `complete: false`. A partial or empty result is not proof that a commitment never existed. Each result retains the original text-read path and does not rewrite model history or task state.
+
+In the 60-turn fixture, locating old evidence by newest-first browsing requires 23 tool-result pages; keyword lookup takes one and returns less than 5% of those serialized result characters. This is a navigation-output comparison, not provider-token accounting or a quality/billing guarantee.

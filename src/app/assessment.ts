@@ -35,6 +35,7 @@ export const AssessmentSchema = z.object({
 
 /** Character limits, not tokenizer counts. Only selected messages enter the first response; all others remain on demand. */
 const TRIGGER_CHARS = 4000, NEAR_CHARS = 1200, WINDOW_CHARS = 400, THREAD_CHARS = 12000
+const PAGE_TEXT_CHARS = 6000, PAGE_MESSAGE_CHARS = 320
 const FINISHED = 'This assessment has finished: it was decided, timed out or restarted'
 const EXPLICIT = 'This is an explicit request, which is routed instead of assessed: use orchestrator_route with its trigger_id and kind accept, attach, stop or ignore'
 type AssessmentContext = Awaited<ReturnType<typeof admissionContext>>
@@ -294,7 +295,20 @@ export class MasterAssessor implements Assessor {
         })
         if (result.next) cursors.add(result.next)
         const next = result.next ? { trigger_id: trigger.id, resource: 'thread', cursor: result.next } : null
-        body = JSON.stringify({ images: references, next_read: next, ...result.body })
+        if (read.resource === 'thread') {
+          // A history page is an index, not an eager dump of every long original.
+          // Fair allocation leaves an excerpt for each message; exact text and images stay in this Eval's scoped cache.
+          const allowance = Math.min(PAGE_MESSAGE_CHARS, Math.floor(PAGE_TEXT_CHARS / Math.max(1, result.messages.length)))
+          const index = result.messages.map(message => {
+            if (message.deleted) { const { text: _text, ...metadata } = message; return metadata }
+            const cut = message.text.length > allowance
+            return { ...message, text: cut ? (allowance > 0 ? `${message.text.slice(0, allowance - 1)}…` : '') : message.text,
+              ...(cut ? { chars: message.text.length } : {}),
+              read: { trigger_id: trigger.id, resource: 'message', message_id: message.id } }
+          })
+          const { messages: _originals, ...metadata } = result.body
+          body = JSON.stringify({ ...metadata, images: references, next_read: next, text_budget_chars: PAGE_TEXT_CHARS, messages: index })
+        } else body = JSON.stringify({ ...result.body, images: references, next_read: next })
       }
       else {
         body = await readRepositoryPath(commands, read.path!, read.resource === 'directory' ? 'directory' : 'file')

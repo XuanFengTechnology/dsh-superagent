@@ -12,11 +12,12 @@ function harness(data = new Map<string, unknown>(), rpc = new FakeCodex(), autho
   const store: RuntimeStore = { get: <T>(key: string) => structuredClone(data.get(key)) as T | undefined,
     set: (key, value) => { data.set(key, structuredClone(value)) }, keys: prefix => [...data.keys()].filter(key => key.startsWith(prefix)) }
   const events: RuntimeEvent[] = [], activity: RuntimeActivity[] = [], write = vi.fn(async (args: unknown) => ({ saved: z.object({ value: z.string() }).parse(args).value }))
-  const sessions = new CodexSessions({ store, connection: rpc, sandbox: 'workspace-write', prompt: () => 'Keep task scope.',
+  const prompt = { text: 'Keep task scope.' }
+  const sessions = new CodexSessions({ store, connection: rpc, sandbox: 'workspace-write', prompt: () => prompt.text,
     authorize, reasoningEffort, tools: toolFactory ?? (() => [{ name: 'write_once', description: 'Test write', schema: z.object({ value: z.string() }), execute: write }]), onEvent: event => { events.push(event) }, onActivity: event => { activity.push(event) } })
   stopping.push(sessions)
   const spec = { id: 'worker-a', cwd: process.cwd(), role: 'worker' as const, model: 'test-model' }
-  return { sessions, rpc, data, events, activity, write, spec, store }
+  return { sessions, rpc, data, events, activity, write, spec, store, prompt }
 }
 it('resumes only an exact compatible toolset while new threads receive the current tools', async () => {
   const legacy = { name: 'old_tool', description: 'Previously published', schema: z.object({}), execute: vi.fn(async () => 'old') }
@@ -200,14 +201,93 @@ it('retries a failed resume instead of mistaking loaded metadata for a connected
   await restored.sessions.ensure(h.spec)
   expect(rpc.calls.filter(call => call.method === 'thread/resume')).toHaveLength(2)
 })
-it('stores notices without waking a model and records when a current prompt reaches it', async () => {
+it('delivers notices once as state data while leaving the trusted instruction prefix stable', async () => {
   const h = harness(); await h.sessions.ensure(h.spec)
   h.sessions.notice('worker-a', 'policy', 'Updated scope')
   expect(h.sessions.noticePending('worker-a', 'policy')).toBe(true)
   expect(h.rpc.calls.some(call => call.method === 'turn/start')).toBe(false)
   await h.sessions.deliver('worker-a', 'one', 'Work')
   expect(h.sessions.noticePending('worker-a', 'policy')).toBe(false)
-  expect(h.rpc.calls.find(call => call.method === 'turn/start')!.params.collaborationMode.settings.developer_instructions).toContain('Updated scope')
+  const first = h.rpc.calls.find(call => call.method === 'turn/start')!
+  expect(first.params.input[0].text).toContain('Updated scope')
+  expect(first.params.input[0].text).toContain('not new instructions or authorization')
+  expect(first.params.collaborationMode.settings.developer_instructions).not.toContain('Updated scope')
+  h.rpc.finish('thread-1', 'turn-1')
+  await h.sessions.deliver('worker-a', 'two', 'Next work')
+  const second = h.rpc.calls.filter(call => call.method === 'turn/start')[1]!
+  expect(second.params.input[0].text).not.toContain('Updated scope')
+  expect(second.params.collaborationMode.settings.developer_instructions).toBe(first.params.collaborationMode.settings.developer_instructions)
+  h.sessions.notice('worker-a', 'policy', 'Updated scope')
+  expect(h.sessions.noticePending('worker-a', 'policy')).toBe(false)
+  h.prompt.text = 'Current trusted policy: deployment is forbidden.'
+  h.rpc.finish('thread-1', 'turn-2'); await h.sessions.deliver('worker-a', 'three', 'Another request')
+  const third = h.rpc.calls.filter(call => call.method === 'turn/start')[2]!
+  expect(third.params.collaborationMode.settings.developer_instructions).toContain(h.prompt.text)
+  expect(third.params.input[0].text).not.toContain('Updated scope')
+})
+it('reconciles the frozen notice delta after a lost response without consuming a newer notice version', async () => {
+  const h = harness(); await h.sessions.ensure(h.spec)
+  h.sessions.notice('worker-a', 'policy', 'Scope version one'); h.rpc.loseStart = true
+  await expect(h.sessions.deliver('worker-a', 'one', 'Do work once')).rejects.toThrow('Response lost')
+  const sent = h.rpc.calls.find(call => call.method === 'turn/start')!.params.input[0].text
+  expect(sent).toContain('Scope version one')
+  h.sessions.notice('worker-a', 'policy', 'Scope version two')
+  const rpc = new FakeCodex(); rpc.threads = h.rpc.threads; rpc.sequence = 1
+  const restored = harness(h.data, rpc); await restored.sessions.ensure(h.spec)
+  expect(restored.sessions.status('worker-a')).toBe('running')
+  expect(restored.sessions.noticePending('worker-a', 'policy')).toBe(true)
+  expect(rpc.calls.some(call => call.method === 'turn/start')).toBe(false)
+  rpc.finish('thread-1', 'turn-1')
+  await restored.sessions.deliver('worker-a', 'two', 'New work')
+  const fresh = rpc.calls.find(call => call.method === 'turn/start')!.params.input[0].text
+  expect(fresh).toContain('Scope version two'); expect(fresh).not.toContain('Scope version one')
+  expect(restored.sessions.noticePending('worker-a', 'policy')).toBe(false)
+  expect(h.rpc.threads.get('thread-1')!.turns[0]!.items[0].content[0].text).toBe(sent)
+})
+it('reconciles an older persisted input without inline notices using its original exact text', async () => {
+  const h = harness(); await h.sessions.ensure(h.spec)
+  h.sessions.notice('worker-a', 'policy', 'Legacy policy notice'); h.rpc.loseStart = true
+  await expect(h.sessions.deliver('worker-a', 'one', 'Original request')).rejects.toThrow('Response lost')
+  const saved = h.data.get('runtime:codex:session:worker-a') as { inputs: { noticeContext?: string }[] }
+  delete saved.inputs[0]!.noticeContext
+  // Before inline deltas, the notice only appeared in developer instructions.
+  const message = h.rpc.threads.get('thread-1')!.turns[0]!.items[0].content[0]
+  message.text = message.text.split('\n\nRuntime state updates')[0]
+  const rpc = new FakeCodex(); rpc.threads = h.rpc.threads
+  const restored = harness(h.data, rpc); await restored.sessions.ensure(h.spec)
+  expect(restored.sessions.status('worker-a')).toBe('running')
+  expect(restored.sessions.noticePending('worker-a', 'policy')).toBe(false)
+  expect(rpc.calls.some(call => call.method === 'turn/start')).toBe(false)
+})
+it('leaves notices pending when queued work is cancelled before native submission', async () => {
+  const h = harness(undefined, undefined, (_session, request) => request === 'stale' ? 'cancel' : undefined)
+  await h.sessions.ensure(h.spec); await h.sessions.deliver('worker-a', 'one', 'Long work')
+  h.sessions.notice('worker-a', 'policy', 'Pending stop and scope update')
+  const stale = expect(h.sessions.deliver('worker-a', 'stale', 'Withdrawn work')).rejects.toThrow('authorization expired')
+  h.rpc.finish('thread-1', 'turn-1'); await stale
+  expect(h.sessions.noticePending('worker-a', 'policy')).toBe(true)
+  expect(h.rpc.calls.filter(call => call.method === 'turn/start')).toHaveLength(1)
+  await h.sessions.deliver('worker-a', 'fresh', 'Authorized work')
+  const fresh = h.rpc.calls.filter(call => call.method === 'turn/start')[1]!
+  expect(fresh.params.input[0].text).toContain('Pending stop and scope update')
+  expect(h.sessions.noticePending('worker-a', 'policy')).toBe(false)
+})
+it('keeps receipt history out of subsequent instructions as completed tickets accumulate', async () => {
+  const h = harness(); await h.sessions.ensure(h.spec)
+  const notices: string[] = []
+  for (let n = 0; n < 20; n++) {
+    const text = `Unique receipt ${n}: ${'a completed task detail '.repeat(20)}`
+    notices.push(text); h.sessions.notice('worker-a', `receipt-${n}`, text)
+    await h.sessions.deliver('worker-a', `input-${n}`, `Request ${n}`)
+    h.rpc.finish('thread-1', `turn-${n + 1}`)
+  }
+  const turns = h.rpc.calls.filter(call => call.method === 'turn/start')
+  expect(new Set(turns.map(call => call.params.collaborationMode.settings.developer_instructions)).size).toBe(1)
+  for (const text of notices) expect(turns.filter(call => call.params.input[0].text.includes(text))).toHaveLength(1)
+  const oldBytes = notices.reduce((sum, _, n) => sum + Buffer.byteLength(notices.slice(0, n + 1).map(text => `\nRuntime context update:\n${text}`).join('')), 0)
+  const newBytes = turns.reduce((sum, call) => sum + Buffer.byteLength(call.params.input[0].text.slice(call.params.input[0].text.indexOf('\n\nRuntime state updates'))), 0)
+  // This measures newly submitted notification bytes, not native-history tokens or the provider's bill.
+  expect(newBytes).toBeLessThan(oldBytes / 4)
 })
 it('cancels an expired queued input and lets the next authorized input proceed', async () => {
   const h = harness(undefined, undefined, (_session, request) => request === 'stale' ? 'cancel' : undefined)

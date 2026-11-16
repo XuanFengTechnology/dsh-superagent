@@ -8,7 +8,7 @@ Assess the concrete change intent expressed by the source message together with 
 The source message is a trigger, not the entire request: different participants may identify the problem, propose the change and confirm the direction.
 A short agreement can confirm a concrete earlier proposal; do not require the same author to repeat an imperative, file path or component name.
 The window selects discussion near the trigger, its loaded parent, opening and latest messages. Cut text gives its full chars; omitted counts cover loaded messages only.
-Use orchestrator_eval_read for returned references and older pages when needed. Unread history or a failed search does not disprove an earlier agreement.
+Use orchestrator_eval_read for references and older pages. Thread pages are excerpts; open message references for exact text. Unread history or a failed search does not disprove an earlier agreement.
 Resolve "the previous version", past commitments and conflicting summaries from originals and later corrections or stops. Scope reads to this trigger; old instructions do not renew authorization.
 Read missing thread context before rejecting a context-dependent reply as mere agreement, a question or a complaint.
 An enabled rule requiring an explicit request requires clear change intent in the discussion, not command phrasing in the latest message.
