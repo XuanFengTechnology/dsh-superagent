@@ -60,7 +60,11 @@ export interface ContextMessage {
   bot?: true; participant?: 'agent'; deleted?: true; reply_to?: string; url?: string; path?: string; line?: number
 }
 export type ContextPartName = 'thread' | 'root' | 'parent'
-export interface ContextPart { messages: ContextMessage[]; next?: string | undefined; body: Record<string, unknown>; status?: string }
+export interface ContextPart {
+  messages: ContextMessage[]; next?: string | undefined; body: Record<string, unknown>; status?: string
+  /** The Source already selected a bounded recent/around-trigger first page. Older pages are read only on demand. */
+  initialWindow?: boolean
+}
 /** Bounded thread context reader used by assessments to inspect messages and images around a trigger. */
 export interface ThreadContext<C> {
   /** The ID of the Trigger's own message among the messages of its Thread. */

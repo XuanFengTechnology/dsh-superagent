@@ -21,6 +21,14 @@ export const Config = s.object({
     .description('Pages of thread context one assessment may read.').volatile(),
   admissionContextTimeoutMs: s.number().min(LIMITS.admissionContextTimeoutMs.min).max(LIMITS.admissionContextTimeoutMs.max).step(1)
     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
+  masterContextMaxChars: s.number().min(LIMITS.masterContextMaxChars.min).max(LIMITS.masterContextMaxChars.max).step(1).default(0)
+    .description('DSH main Session history high-water mark in serialized characters, not tokens. 0 disables; an initial enabled value is 160000. Replacement only occurs at safe turn boundaries.').volatile(),
+  masterContextKeepTurns: s.number().min(LIMITS.masterContextKeepTurns.min).max(LIMITS.masterContextKeepTurns.max).step(1).default(4)
+    .description('Complete recent main-Session turns retained verbatim when older history is replaced.').volatile(),
+  masterContextMinTurns: s.number().min(LIMITS.masterContextMinTurns.min).max(LIMITS.masterContextMinTurns.max).step(1).default(16)
+    .description('Minimum completed main-Session turns between history replacements, preserving cache reuse within an epoch.').volatile(),
+  masterContextMinReductionPercent: s.number().min(LIMITS.masterContextMinReductionPercent.min).max(LIMITS.masterContextMinReductionPercent.max).step(1).default(75)
+    .description('Minimum serialized-character reduction before main history replacement. A size guard, not proof of lower token cost.').volatile(),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
@@ -29,6 +37,10 @@ export interface Machine {
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
+  masterContextMaxChars?: Volatile<number>
+  masterContextKeepTurns?: Volatile<number>
+  masterContextMinTurns?: Volatile<number>
+  masterContextMinReductionPercent?: Volatile<number>
 }
 const MOVED: Record<string, string> = {
   repository: 'on the GitHub Source', branchPrefix: 'in the prepare command of the Execution settings', github: 'on the GitHub Source',
@@ -40,8 +52,10 @@ const MOVED: Record<string, string> = {
 export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
-  const { stateDir, standalone, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
-  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, ...(standalone ? { standalone: true } : {}) }
+  const { stateDir, standalone, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
+    masterContextMaxChars, masterContextKeepTurns, masterContextMinTurns, masterContextMinReductionPercent } = config
+  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
+    masterContextMaxChars, masterContextKeepTurns, masterContextMinTurns, masterContextMinReductionPercent, ...(standalone ? { standalone: true } : {}) }
 }
 
 export const GithubAccountsSchema = z.object({

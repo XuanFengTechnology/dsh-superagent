@@ -96,6 +96,7 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 | --- | --- | --- |
 | `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Back it up before upgrades |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
+| `masterContextMaxChars`, `masterContextKeepTurns`, `masterContextMinTurns`, `masterContextMinReductionPercent` | no | Optional DSH main-history size guard. Defaults: disabled (`0`), retain `4` complete turns, wait `16` completed turns between epochs, require `75%` serialized-character reduction. These are not billed-token or cost thresholds. |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
 

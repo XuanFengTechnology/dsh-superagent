@@ -10,6 +10,7 @@ import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
+import { MainContextLifecycle, type MainContextPolicy } from './context-lifecycle.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
@@ -25,12 +26,14 @@ import type { SourceSessionTools } from '../sources/host.ts'
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
+  readonly store: Pick<Store, 'tickets' | 'threads' | 'receipts' | 'settings' | 'get' | 'set' | 'keys'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
   readonly health: HealthEntry
   readonly masterId: string
+  /** 0 maxChars disables replacement; read afresh so operators can tune cache/cost tradeoffs without changing tool schemas. */
+  mainContextPolicy?(): MainContextPolicy
   readonly lifetime: AbortSignal
   /** Standalone workers must not inherit a coding-only host persona. */
   readonly completeWorkerPrompt?: boolean
@@ -98,6 +101,7 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
  */
 export class Sessions {
   private readonly agentDelivery: AgentDelivery
+  private readonly mainContext: MainContextLifecycle
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
@@ -106,6 +110,8 @@ export class Sessions {
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
+    this.mainContext = new MainContextLifecycle({ context: host.context, store: host.store, masterId: host.masterId,
+      policy: () => host.mainContextPolicy?.() ?? { maxChars: 0, keepTurns: 4, minTurns: 16, minReductionPercent: 75 } })
     // Deliver relays and notices to the main Session in the order they were queued.
     host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
@@ -113,6 +119,11 @@ export class Sessions {
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
     const ctx = this.ctx
+    ctx.on('agent/pre-step', async ({ agent, turn, signal }, next) => {
+      const decision = await next()
+      if (decision.kind !== 'enter' || this.host.closing()) return decision
+      return await this.mainContext.prepare(agent, turn, signal) ? { ...decision, startsRequestSeries: true } : decision
+    })
     ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
@@ -302,6 +313,10 @@ export class Sessions {
     if (this.bindings.get(agent) !== binding) return
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
+    if (master) {
+      const tool = this.mainContext.readTool(agent)
+      register(tool.name, tool.description, tool.schema, tool.execute)
+    }
     for (const [namespace, factory] of this.sourceTools) this.bindSourceTools(agent, binding, namespace, factory)
     if (master) {
       const parent = scopeParentOf(agent)

@@ -33,8 +33,8 @@ export const AssessmentSchema = z.object({
 }).strict().refine(value => value.decision !== 'accept' || !directionAllowed(value.direction) || !value.rule_assessments.some(rule => rule.matched)
   || !!value.worktree_name, { message: 'Accepted work requires a short English worktree_name', path: ['worktree_name'] })
 
-/** Character limits in the initial thread window: for the trigger itself, its two nearest neighbours, other window messages, and stub previews. */
-const TRIGGER_CHARS = 4000, NEAR_CHARS = 1200, WINDOW_CHARS = 400, STUB_CHARS = 50
+/** Character limits, not tokenizer counts. Only selected messages enter the first response; all others remain on demand. */
+const TRIGGER_CHARS = 4000, NEAR_CHARS = 1200, WINDOW_CHARS = 400, THREAD_CHARS = 12000
 const FINISHED = 'This assessment has finished: it was decided, timed out or restarted'
 const EXPLICIT = 'This is an explicit request, which is routed instead of assessed: use orchestrator_route with its trigger_id and kind accept, attach, stop or ignore'
 type AssessmentContext = Awaited<ReturnType<typeof admissionContext>>
@@ -42,7 +42,10 @@ type ReadCache = {
   snapshots: Map<string, string>; images: Map<string, { id: string; text: string }>; messages: Map<string, string>; cursors: Set<string>
 }
 /** Per-evaluation state kept while an Eval runs: served reads cache, loaded thread context (or error), and any in-flight initial load. */
-interface EvalReads { cache: ReadCache; context?: AssessmentContext; error?: string; loading?: Promise<void> }
+interface EvalReads {
+  cache: ReadCache; sources: Map<string, TriggerContext | undefined>
+  context?: AssessmentContext; error?: string; loading?: Promise<void>
+}
 /** Message returned when assessing a Trigger whose Source provides no thread context. */
 const NO_CONTEXT = 'This Source gives no Thread context; assess the Trigger\'s own text and the batch.'
 /** Host dependencies used by `MasterAssessor`. */
@@ -122,11 +125,17 @@ export class MasterAssessor implements Assessor {
       if (!this.live(evalId, trigger)) throw new Error(FINISHED)
       const context = this.host.threadContext(trigger)
       const messages = new Map([[context?.messageId ?? '', trigger.text]])
-      reads = { cache: { snapshots: new Map(), images: new Map(), messages, cursors: new Set() } }
+      reads = { cache: { snapshots: new Map(), images: new Map(), messages, cursors: new Set() }, sources: new Map([[trigger.id, context]]) }
       this.evals.set(evalId, reads)
       this.imageReferences(context, trigger, trigger.text, context?.messageId ?? '', reads.cache)
     }
     return reads
+  }
+  /** Keep one reader identity per trigger/evaluation so a Source can freeze its history snapshot, not its permissions. */
+  private source(evalId: string, trigger: Trigger): TriggerContext | undefined {
+    const { sources } = this.reads(evalId, trigger)
+    if (!sources.has(trigger.id)) sources.set(trigger.id, this.host.threadContext(trigger))
+    return sources.get(trigger.id)
   }
   private imageReferences(context: TriggerContext | undefined, trigger: Trigger, text: string, messageId: string, cache: ReadCache) {
     return (context?.images(text) ?? []).map(imageKey => {
@@ -140,7 +149,7 @@ export class MasterAssessor implements Assessor {
     caller?.throwIfAborted()
     const reads = this.reads(evalId, trigger)
     if (reads.context || reads.error !== undefined) return
-    const thread = this.host.threadContext(trigger)
+    const thread = this.source(evalId, trigger)
     if (!thread) { reads.error = NO_CONTEXT; return }
     let loading = reads.loading
     if (!loading) {
@@ -174,35 +183,60 @@ export class MasterAssessor implements Assessor {
   }
   /**
    * Returns the `orchestrator_eval` payload: the trigger's text once (up to `TRIGGER_CHARS`), batch peers, related tickets
-   * on the thread, the Policy version its Eval was built from, and the initial thread window (first five messages and five
-   * on either side of the trigger, truncated to `WINDOW_CHARS` or `NEAR_CHARS` for its two nearest neighbours with total
-   * length and image IDs, plus other loaded messages as `STUB_CHARS` previews; `orchestrator_eval_read` reads any message
-   * in full by ID).
+   * on the thread, the Policy version its Eval was built from, and a bounded recent window. Omitted messages do not
+   * produce repeated stubs. Lengths, gap counts and read references make missing context explicit.
    * Assessment instructions live in the main Session's prompt (`prompts/admission.md`), not in this payload.
    */
   async context(triggerId: string, signal?: AbortSignal) {
     const { candidate, trigger } = this.evalFor(triggerId)
     await this.seed(candidate.evalId, trigger, signal)
     const { context, error } = this.evals.get(candidate.evalId) ?? {}
-    const source = this.host.threadContext(trigger)
+    const source = this.source(candidate.evalId, trigger)
     const images = (text: string) => source?.images(text) ?? []
     const imageIds = (id: string, text: string) => { const keys = images(text); return keys.length
       ? { images: keys.map(key => `${id}/${key}`) } : {} }
-    const cut = (text: string, limit: number) => text.length <= limit ? { text } : { text: `${text.slice(0, limit)}…`, chars: text.length }
+    const cut = (text: string, limit: number) => text.length <= limit ? { text }
+      : { text: limit > 0 ? `${text.slice(0, limit)}…` : '', chars: text.length }
     const thread = context ? (() => {
-      const shown = new Map(context.window.entries.map(entry => [entry.message.id, entry]))
       const at = context.messages.findIndex(message => message.id === source?.messageId)
-      const messages = context.messages.map((message, index) => {
+      let remaining = THREAD_CHARS
+      // Reserve the parent, nearest context AND newest corrections before less relevant old discussion.
+      const budgets = new Map<string, number>()
+      const priority = [...context.window.entries].sort((a, b) => {
+        const anchor = at >= 0 ? at : context.messages.length - 1
+        const parent = context.messages[at]?.reply_to
+        const score = (entry: typeof a) => {
+          if (entry.message.id === parent) return -1
+          const distance = Math.abs(entry.position - 1 - anchor)
+          if (distance <= 2) return distance
+          if (entry.position > context.messages.length - 4) return 3
+          return 4 + distance
+        }
+        return score(a) - score(b)
+      })
+      for (const { message, position } of priority) {
+        if (message.deleted || position - 1 === at) continue
+        const near = at >= 0 && Math.abs(position - 1 - at) <= 2
+        const chars = Math.min(message.text.length, near ? NEAR_CHARS : WINDOW_CHARS, Math.max(0, remaining - 1))
+        budgets.set(message.id, chars)
+        remaining -= chars + (chars > 0 && message.text.length > chars ? 1 : 0)
+      }
+      const messages = context.window.entries.map(({ message, position, omitted_before }) => {
+        const index = position - 1
         const author = { id: message.id, from: message.from, ...message.bot ? { bot: true } : {}, ...message.participant ? { participant: message.participant } : {} }
-        if (message.deleted) return { ...author, deleted: true }
-        if (!shown.has(message.id)) return { ...author, preview: message.text.replace(/\s+/g, ' ').slice(0, STUB_CHARS) }
+        const location = { position, ...(omitted_before ? { omitted_before } : {}) }
+        if (message.deleted) return { ...author, ...location, deleted: true }
         // The trigger's own text is already included once at the top level.
-        if (index === at) return { ...author, at: message.at, trigger: true }
-        const near = at >= 0 && Math.abs(index - at) <= 2
-        return { ...author, at: message.at, ...cut(message.text, near ? NEAR_CHARS : WINDOW_CHARS), ...imageIds(message.id, message.text) }
+        if (index === at) return { ...author, ...location, at: message.at, trigger: true }
+        return { ...author, ...location, at: message.at, ...cut(message.text, budgets.get(message.id) ?? 0),
+          ...(message.reply_to ? { reply_to: message.reply_to } : {}), ...imageIds(message.id, message.text),
+          read: { trigger_id: trigger.id, resource: 'message', message_id: message.id } }
       })
       return { complete: context.complete, loaded_messages: context.messages.length, source_found: context.window.source_found,
-        ...context.next ? { next_cursor: context.next } : {}, messages }
+        shown_messages: messages.length, omitted_messages: context.messages.length - messages.length,
+        omitted_after: context.window.omitted_after, text_budget_chars: THREAD_CHARS,
+        ...context.next ? { next_cursor: context.next } : {},
+        read: { trigger_id: trigger.id, resource: 'thread' }, messages }
     })() : { error: error ?? 'Call orchestrator_eval to load initial context', complete: false }
     const settings = this.host.settings()
     const others = candidate.triggers.filter(item => item.id !== trigger.id)
@@ -232,7 +266,7 @@ export class MasterAssessor implements Assessor {
         if (read.offset !== 0) throw new Error('Images are not paginated; use offset 0')
         const image = images.get(read.image_id!)
         if (!image) throw new Error('Unknown image reference. Read the source/root/thread for this trigger first and copy its image read arguments.')
-        const source = this.host.threadContext(trigger)
+        const source = this.source(candidate.evalId, trigger)
         if (!source) throw new Error(NO_CONTEXT)
         const key = read.image_id!.slice(read.image_id!.indexOf('/') + 1)
         return source.image(agent, commands, image, key, this.host.deployment.stateDir, signal)
@@ -244,7 +278,7 @@ export class MasterAssessor implements Assessor {
         return textPage(read.resource, cached, read.offset, 4000)
       }
       let body: string
-      const source = this.host.threadContext(trigger)
+      const source = this.source(candidate.evalId, trigger)
       if (read.resource === 'message') {
         const message = messages.get(read.message_id ?? source?.messageId ?? '')
         if (message === undefined) throw new Error('Unknown message reference. Use resource=root/parent or read the thread first; copy a returned message read call.')

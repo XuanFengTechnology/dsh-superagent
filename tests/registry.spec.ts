@@ -73,6 +73,23 @@ describe('Source registry', () => {
     expect(await sources.send(message('quiet'), commands)).toBe('gone')
     expect(sources.threadContext({ ...trigger, source: 'quiet' })).toBeUndefined()
   })
+  it('refreshes current config and revocation for a retained history reader', async () => {
+    let settings = SettingsSchema.parse({ sources: { probe: { enabled: true, config: { interval: 7 } } } })
+    const sources = new SourceRegistry(() => settings)
+    const unregister = sources.register({ ...probe, threadContext: { messageId: trigger => trigger.id,
+      read: async (_commands, _trigger, _part, _cursor, config) => ({ messages: [], body: { interval: config.interval } }) } })
+    const context = sources.threadContext({ id: 't', source: 'probe', threads: [{ source: 'probe', id: '1' }],
+      actor: { source: 'probe', id: 'u' }, human: true, at: '', text: '', meta: {} })!
+    const commands = {} as Commands
+    expect(await context.read(commands, 'thread')).toMatchObject({ body: { interval: 7 } })
+    settings = SettingsSchema.parse({ sources: { probe: { enabled: true, config: { interval: 9 } } } })
+    expect(await context.read(commands, 'thread', 'older')).toMatchObject({ body: { interval: 9 } })
+    settings.sources.probe!.enabled = false
+    expect(() => context.read(commands, 'thread', 'older')).toThrow('Source disabled')
+    unregister()
+    expect(() => context.read(commands, 'thread')).toThrow('Source no longer installed')
+  })
+
   it('refuses a kind that declares a health entry another kind or dsh-superagent itself reports, and gives up its entries at unregister', () => {
     const board = new HealthBoard()
     // Pre-claim built-in health entries; sync:* entries are reserved for settings sync.

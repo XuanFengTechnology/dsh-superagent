@@ -174,6 +174,9 @@ export class Runtime extends Service implements SourceHost {
           },
         } }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
+        mainContextPolicy: () => ({ maxChars: machine.masterContextMaxChars?.get() ?? 0,
+          keepTurns: machine.masterContextKeepTurns?.get() ?? 4, minTurns: machine.masterContextMinTurns?.get() ?? 16,
+          minReductionPercent: machine.masterContextMinReductionPercent?.get() ?? 75 }),
         owns: ticket => routed.owns(ticket, 'dsh'),
         lifetime: this.lifetime, completeWorkerPrompt: machine.standalone, sourceInstructions: ticket => `${this.promptSections.render()}\n${ticket ? '' : routed.instructions()}`,
         closing: () => this.closing(), environment,

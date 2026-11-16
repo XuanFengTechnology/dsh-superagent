@@ -106,16 +106,24 @@ export class SourceRegistry implements SourceScope {
     return { threads: [...new Set(found.flatMap(item => item.threads))], terms: [...new Set(found.flatMap(item => item.terms))] }
   }
   repliesTo(trigger: Trigger): string | undefined { return this.kinds.get(trigger.source)?.repliesTo?.(trigger) }
-  threadContext(trigger: Trigger, settings = this.settings()): TriggerContext | undefined {
+  threadContext(trigger: Trigger, settings?: Settings): TriggerContext | undefined {
     const kind = this.kinds.get(trigger.source)
     const context = kind?.threadContext
     if (!kind || !context) return undefined
-    const { config } = this.resolve(kind, settings.sources[kind.kind])
+    // Readers may live for an evaluation. Refresh permissions/config for each read,
+    // while keeping their message snapshot identity stable.
+    const config = () => {
+      if (this.kinds.get(trigger.source) !== kind) throw new Error(`Source no longer installed: ${trigger.source}`)
+      const instance = this.resolve(kind, (settings ?? this.settings()).sources[kind.kind])
+      if (!instance.enabled) throw new Error(`Source disabled: ${trigger.source}`)
+      return instance.config
+    }
     return {
       messageId: context.messageId(trigger),
-      read: (commands, part, cursor) => context.read(commands, trigger, part, cursor, config),
+      read: (commands, part, cursor) => context.read(commands, trigger, part, cursor, config()),
       images: text => context.images?.(text) ?? [],
       image: async (agent, commands, message, key, stateDir, signal) => {
+        config()
         if (!context.image) throw new Error(`The ${kind.kind} Source has no images`)
         return context.image(agent, commands, trigger, message, key, stateDir, signal)
       },

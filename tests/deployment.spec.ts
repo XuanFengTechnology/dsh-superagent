@@ -45,8 +45,11 @@ describe('configuration schema', () => {
     const read = machineOf(Config({ stateDir: join(dir, 'state') }))
     // Limits are volatile references that the loader updates in place and callers read when used.
     expect({ ...read, promptMaxChars: read.promptMaxChars.get(), admissionContextMaxPages: read.admissionContextMaxPages.get(),
-      admissionContextTimeoutMs: read.admissionContextTimeoutMs.get() })
-      .toEqual({ stateDir: join(dir, 'state'), promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 })
+      admissionContextTimeoutMs: read.admissionContextTimeoutMs.get(), masterContextMaxChars: read.masterContextMaxChars!.get(),
+      masterContextKeepTurns: read.masterContextKeepTurns!.get(), masterContextMinTurns: read.masterContextMinTurns!.get(),
+      masterContextMinReductionPercent: read.masterContextMinReductionPercent!.get() })
+      .toEqual({ stateDir: join(dir, 'state'), promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000,
+        masterContextMaxChars: 0, masterContextKeepTurns: 4, masterContextMinTurns: 16, masterContextMinReductionPercent: 75 })
     expect(() => Config(minimal({ stateDir: 'relative/dir' }))).toThrow()
     expect(() => Config(minimal({ stateDir: '~/dir' }))).toThrow()
   })

@@ -111,6 +111,26 @@ it('reads the context of a Trigger through its Source, and none for a Source tha
   expect(await s.tools.orchestrator_eval_read!({ trigger_id: 'other-2', resource: 'message', offset: 0 },
     signal)).toMatchObject({ text: 'issue 2' })
 })
+it('keeps a source snapshot reader stable within an evaluation and renews it for another evaluation', async () => {
+  let newest = 5
+  const factory = vi.fn((trigger: Trigger) => {
+    const upper = newest
+    return { messageId: trigger.id, read: async () => ({ messages: [], body: { upper }, initialWindow: true }),
+      images: () => [], image: async () => ({}) }
+  })
+  const s = setup('inferred', undefined, factory)
+  s.engine.receive(issue(1)); s.engine.evaluateDue()
+  await s.assessor.context('issue-1', signal)
+  newest = 6
+  const read = (id: string) => s.tools.orchestrator_eval_read!({ trigger_id: id, resource: 'thread', offset: 0 }, signal)
+  expect(await read('issue-1')).toMatchObject({ text: expect.stringContaining('"upper":5') })
+  await s.assessor.context('issue-1', signal)
+  expect(factory).toHaveBeenCalledTimes(1)
+  s.engine.receive(issue(2)); s.engine.evaluateDue()
+  expect(await read('issue-2')).toMatchObject({ text: expect.stringContaining('"upper":6') })
+  expect(factory).toHaveBeenCalledTimes(2)
+})
+
 it('routes an explicit candidate instead of assessing it: each eval tool names the routing tools', async () => {
   const s = setup('explicit')
   s.engine.receive(issue(1)); s.engine.evaluateDue()
@@ -131,7 +151,7 @@ it('asks the assessment only for decisions its tool accepts, which no longer inc
   expect(result('ignore', { ticket_id: 't' })).toBe(false)
 })
 
-it('loads a window without the assessment instructions: the trigger once, cut messages with their length, and stubs for the rest',
+it('loads recent context without repeated old-message stubs and keeps original text readable',
   async () => {
   const bodies = Array.from({ length: 30 }, (_, i) => `comment ${i}: ${'the label reads oddly on the settings page. '.repeat(i % 4 === 0
     ? 40 : 3)}`)
@@ -145,16 +165,33 @@ it('loads a window without the assessment instructions: the trigger once, cut me
   const messages = new Map(result.thread.messages.map(message => [message.id as string, message]))
   const at = (i: number) => messages.get(`https://github.com/acme/widgets/issues/1#c${i}`)!
   // The trigger's own text is given once at top level; its two nearest neighbours keep more text than the rest of the window.
-  expect(at(15)).toEqual({ id: expect.any(String), from: 'bob', at: expect.any(String), trigger: true })
+  expect(at(15)).toMatchObject({ id: expect.any(String), from: 'bob', at: expect.any(String), trigger: true })
   expect(at(16)).toMatchObject({ chars: bodies[16]!.length, text: `${bodies[16]!.slice(0, 1200)}…` })
   expect(at(12)).toMatchObject({ chars: bodies[12]!.length, text: `${bodies[12]!.slice(0, 400)}…` })
   expect(at(14)).toMatchObject({ text: bodies[14] })
   expect(at(14)).not.toHaveProperty('chars')
-  // Messages outside the window are stubs that orchestrator_eval_read can read in full.
-  expect(at(8)).toEqual({ id: expect.any(String), from: 'bob', preview: bodies[8]!.slice(0, 50) })
-  const whole = await s.tools.orchestrator_eval_read!({ trigger_id: 'c15', resource: 'message', message_id: at(8).id }, signal)
-  expect(JSON.stringify(whole)).toContain(bodies[8]!.slice(-40))
-  expect(JSON.stringify(result).length).toBeLessThan(9000)
+  // Unselected history is not repeatedly injected, but remains available through scoped reads.
+  expect(at(20)).toBeUndefined()
+  expect(result.thread).toMatchObject({ omitted_messages: expect.any(Number), read: { resource: 'thread' } })
+  const whole = await s.tools.orchestrator_eval_read!({ trigger_id: 'c15', resource: 'message',
+    message_id: 'https://github.com/acme/widgets/issues/1#c20' }, signal)
+  expect(JSON.stringify(whole)).toContain(bodies[20]!.slice(0, 40))
+  expect(JSON.stringify(result).length).toBeLessThan(16000)
+})
+
+it.each([500, 1000])('bounds long history without starving the latest stop or attachment (old trigger %i)', async anchor => {
+  const messages = Array.from({ length: 2000 }, (_, i) => ({ id: `m${i}`, from: 'bob', at: String(i), text: '约定细节'.repeat(5000) }))
+  messages[1999]!.text = 'Do not continue until the corrected version is confirmed [image:revision]'
+  const context = { messageId: `m${anchor}`, read: async () => ({ messages, body: { messages } }),
+    images: (text: string) => text.includes('[image:revision]') ? ['revision'] : [], image: async () => ({ ok: true }) }
+  const s = setup('inferred', undefined, () => context)
+  s.engine.receive(issue(1)); s.engine.evaluateDue()
+  const result = await s.assessor.context('issue-1', signal)
+  const thread = result.thread as { messages: { id: string; text?: string; images?: string[] }[]; omitted_messages: number }
+  expect(thread.messages.length).toBeLessThanOrEqual(25)
+  expect(thread.messages.reduce((sum, m) => sum + (m.text?.length ?? 0), 0)).toBeLessThanOrEqual(12000)
+  expect(thread.omitted_messages).toBeGreaterThan(1970)
+  expect(thread.messages.find(m => m.id === 'm1999')).toMatchObject({ text: expect.stringContaining('Do not continue'), images: ['m1999/revision'] })
 })
 
 it('lets the main Session read on from the cursor its loaded window ends with, and points a cut batch message at its whole text', async () => {
