@@ -31,7 +31,8 @@ import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
-import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
+import { candidateCard, repliedTo, replyContext, sourceLink, type LinkHost } from './links.ts'
+import { SourceParentReads } from './source-parent.ts'
 import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
@@ -160,9 +161,13 @@ export class Runtime extends Service implements SourceHost {
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
-      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
+      const pages = new TextCache(4_000_000)
+      const resources: ResourceHost = { store, pages, prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
-        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link, runtimeResources: {
+        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link,
+        repliedTo: (trigger, ticket) => repliedTo({ store, sources }, trigger, ticket),
+        replyContext: (trigger, ticket) => replyContext({ store, sources }, trigger, ticket),
+        sourceParent: new SourceParentReads({ store, sources, commands, pages }), runtimeResources: {
           transcript: async id => {
             const ticket = store.tickets.get(id.slice('worker-'.length))
             if (!ticket || !routed.owns(ticket, 'codex')) return undefined
@@ -187,13 +192,15 @@ export class Runtime extends Service implements SourceHost {
       const slots = new WorkerSlots(() => [...(this.dshExecutor?.activeTickets() ?? []), ...(this.codexWorkers?.activeTickets() ?? [])], () => store.settings().executor.maxWorkers)
       this.dshExecutor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine, slots,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
-        owns: ticket => routed.owns(ticket, 'dsh'), repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+        owns: ticket => routed.owns(ticket, 'dsh'), repliedTo: (trigger, ticket) => repliedTo({ store, sources }, trigger, ticket),
+        replyContext: (trigger, ticket) => replyContext({ store, sources }, trigger, ticket) })
       routed.register({ kind: 'dsh', executor: this.dshExecutor, available: () => !this.closing() })
       const codexHealth = board.claim('backend:codex')
       this.codexWorkers = new CodexWorkerBackend({ store, get engine() { return runtime.engine }, effects, slots, stateDir: machine.stateDir,
         onActivity: activity => { const source = activitySource(store, activity); if (source) this.activityFeed.emit(source, activity) },
         lifetime: this.lifetime, paused: () => this.paused(), closing: () => this.closing(), owns: ticket => routed.owns(ticket, 'codex'),
-        sourceLink: link, relay: (id, text) => sessions.relay(id, text),
+        sourceLink: link, repliedTo: (trigger, ticket) => repliedTo({ store, sources }, trigger, ticket),
+        replyContext: (trigger, ticket) => replyContext({ store, sources }, trigger, ticket), relay: (id, text) => sessions.relay(id, text),
         allowed: id => { const ticket = store.tickets.get(id), origin = ticket && store.triggers.get(ticket.origin.triggerId); return !!origin && !origin.meta.offline_backlog && sources.scope(origin).listened },
         prompt: spec => {
           const ticket = store.tickets.get(spec.id.slice('worker-'.length))!, version = prompts.current()

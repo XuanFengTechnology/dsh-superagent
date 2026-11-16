@@ -6,17 +6,21 @@ import { z } from 'zod'
 import { CodexHost } from '../src/runtime/codex-host.ts'
 import type { OutboundMessage, Trigger } from '../src/core/index.ts'
 import type { RuntimeActivity } from '../src/runtime/ports.ts'
+import type { ContextPart } from '../src/sources/kind.ts'
 import { FakeCodex } from './fixtures/codex.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => { for (const dispose of cleanup.splice(0)) await dispose() })
-async function harness() {
+async function harness(repliesTo?: (trigger: Trigger) => string | undefined, readParent?: (trigger: Trigger) => Promise<ContextPart>) {
   const directory = mkdtempSync(join(tmpdir(), 'superagent-codex-')), rpc = new FakeCodex(), sent: OutboundMessage[] = []
   const host = new CodexHost({ stateDir: join(directory, 'state'), workspace: join(directory, 'work'), model: 'test-model',
     process: { executable: process.execPath }, connection: rpc })
   cleanup.push(async () => { await host.stop(); rmSync(directory, { recursive: true, force: true }) })
   host.sources.register({ kind: 'chat', title: { en: 'Chat', zh: '聊天' }, description: { en: 'Test', zh: '测试' }, schema: z.object({}), fields: [], health: ['chat'],
-    scope: () => ({ listened: true, observed: false, row: 'direct' }), channel: {
+    scope: () => ({ listened: true, observed: false, row: 'direct' }), ...repliesTo ? { repliesTo } : {},
+    threadContext: readParent ? { messageId: trigger => trigger.id,
+      read: async (_commands, trigger, part) => part === 'parent' ? readParent(trigger) : { messages: [], body: {} } } : undefined,
+    channel: {
       send: async (_host, message) => { if (!sent.some(item => item.id === message.id)) sent.push(message); return 'sent' },
       link: () => ({ url: '', label: { en: 'chat', zh: '聊天' } }),
     } })
@@ -34,6 +38,83 @@ async function harness() {
   }
   return { host, rpc, sent, message, call }
 }
+const replyParent = (trigger: Trigger) => typeof trigger.meta.reply_to === 'string' ? trigger.meta.reply_to : undefined
+const turnInput = (rpc: FakeCodex, thread: string, turn = 0) => JSON.parse(rpc.threads.get(thread)!.turns[turn]!.items[0].content[0].text.split('\n')[1])
+
+it('delivers a short stored reply parent and an original-read reference to a newly accepted private Codex worker', async () => {
+  const h = await harness(replyParent), parent = { ...h.message('reply-parent'), text: 'Use the earlier design.\n'.repeat(500) }
+  h.host.store.triggers.save(parent)
+  h.host.receive({ ...h.message('reply-request'), text: 'Please implement this one.', meta: { reply_to: parent.id } })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))
+  await h.call('thread-1', 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: 'reply-request',
+    title: 'Referenced design', worktree_name: 'referenced-design', acknowledgement: 'Checking the referenced design.' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(1))
+  const input = turnInput(h.rpc, 'thread-2')
+  expect(input.trigger.replies_to).toMatchObject({ trigger_id: parent.id, read: `trigger/${parent.id}`,
+    preview: parent.text.replace(/\s+/g, ' ').slice(0, 160) })
+  expect(input.trigger.replies_to.preview.length).toBe(160)
+  expect(JSON.stringify(input).length).toBeLessThan(1200)
+  expect(await h.call('thread-2', 'orchestrator_read', { resource: input.trigger.replies_to.read, limit: 500 }))
+    .toMatchObject({ text: parent.text.slice(0, 500), total_chars: parent.text.length })
+  expect(await h.call('thread-2', 'orchestrator_read', { resource: 'trigger/reply-request' }))
+    .toMatchObject({ replied_to: { trigger_id: parent.id, read: `trigger/${parent.id}` } })
+  expect(h.rpc.calls.filter(call => call.method === 'thread/start')).toHaveLength(2)
+})
+
+it('keeps reply references on follow-ups even when the parent is already part of the persistent Codex task', async () => {
+  const h = await harness(replyParent)
+  h.host.receive(h.message('original-reply'))
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))
+  await h.call('thread-1', 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: 'original-reply',
+    title: 'Original request', worktree_name: 'original-request', acknowledgement: 'Received.' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(1))
+  const catalog = JSON.stringify(h.rpc.calls.filter(call => call.method === 'thread/start')[1]!.params.dynamicTools)
+  const original = h.message('original-reply')
+  h.host.receive({ ...h.message('followup-reply'), text: 'Use this request, with the latest correction.', meta: { reply_to: original.id } })
+  await vi.waitFor(() => expect(h.host.store.tickets.open()[0]!.undelivered.length).toBeGreaterThan(0))
+  h.rpc.finish('thread-2', h.rpc.threads.get('thread-2')!.turns[0]!.id, 'completed', 'Waiting for the follow-up.')
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(2))
+  expect(turnInput(h.rpc, 'thread-2', 1)).toMatchObject({ trigger_id: 'followup-reply', text: 'Use this request, with the latest correction.',
+    replies_to: { trigger_id: original.id, preview: original.text, read: `trigger/${original.id}` } })
+  expect(h.rpc.calls.filter(call => call.method === 'thread/start')).toHaveLength(2)
+  expect(JSON.stringify(h.rpc.calls.filter(call => call.method === 'thread/start')[1]!.params.dynamicTools)).toBe(catalog)
+})
+
+it('gives the Codex worker an on-demand parent read when an earlier employee reply is absent from received triggers', async () => {
+  const earlier = { id: 'sent-reply', from: 'assistant', at: '2026-01-01T00:00:00.000Z', text: 'Previously suggested design with its exact dimensions.', bot: true as const }
+  const readParent = vi.fn(async () => ({ messages: [earlier], body: { messages: [earlier] } }))
+  const h = await harness(replyParent, readParent)
+  h.host.receive({ ...h.message('reference-to-sent'), text: 'Continue with this option.', meta: { reply_to: earlier.id } })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))
+  await h.call('thread-1', 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: 'reference-to-sent',
+    title: 'Referenced response', worktree_name: 'referenced-response', acknowledgement: 'Checking the original response.' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(1))
+  const input = turnInput(h.rpc, 'thread-2')
+  expect(input.trigger.replies_to).toMatchObject({ status: 'not_stored', read: 'source-parent/reference-to-sent' })
+  expect(readParent).not.toHaveBeenCalled()
+  expect(h.host.store.triggers.get(earlier.id)).toBeUndefined()
+  const original = await h.call('thread-2', 'orchestrator_read', { resource: input.trigger.replies_to.read })
+  expect(JSON.stringify(original)).toContain(earlier.text)
+  expect(readParent).toHaveBeenCalledTimes(1)
+  expect(h.host.store.triggers.get(earlier.id)).toBeUndefined()
+})
+
+it.each(['outside-ticket', 'no-source-mapping'] as const)('does not inject reply-parent text for %s', async reason => {
+  const h = await harness(reason === 'no-source-mapping' ? undefined : replyParent)
+  const parent = { ...h.message('private-parent'), text: 'PRIVATE_PARENT_SENTINEL',
+    ...(reason === 'outside-ticket' ? { threads: [{ source: 'chat', id: 'other-private-chat' }] } : {}) }
+  h.host.store.triggers.save(parent)
+  h.host.receive({ ...h.message('scoped-reply'), meta: { reply_to: parent.id } })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-1')!.turns.length).toBe(1))
+  await h.call('thread-1', 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: 'scoped-reply',
+    title: 'Scoped request', worktree_name: 'scoped-request', acknowledgement: 'Received.' }] })
+  await vi.waitFor(() => expect(h.rpc.threads.get('thread-2')?.turns.length).toBe(1))
+  const input = turnInput(h.rpc, 'thread-2')
+  expect(input.trigger).not.toHaveProperty('replies_to')
+  expect(JSON.stringify(input)).not.toContain(parent.text)
+  expect(await h.call('thread-2', 'orchestrator_read', { resource: 'trigger/scoped-reply' })).not.toHaveProperty('replied_to')
+})
+
 it('exposes ephemeral Codex worker activity to registered Sources and supports unsubscribe', async () => {
   const h = await harness(), activity: RuntimeActivity[] = []
   const dispose = h.host.registerRuntimeActivity('chat', value => { activity.push(value) })

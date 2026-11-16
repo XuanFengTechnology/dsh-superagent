@@ -30,6 +30,10 @@ export interface CodexExecutorHost {
   routed?: boolean
   relay(id: string, text: string): void
   sourceLink(trigger: Trigger): Promise<{ source_url?: string; source_url_read?: string }>
+  /** Stored reply parent after applying the ticket's current read scope, if the Source can resolve it. */
+  repliedTo?(trigger: Trigger, ticket?: Ticket): Trigger | undefined
+  /** On-demand Source parent read when the original has not been retained in the trigger store. */
+  replyContext?(trigger: Trigger, ticket?: Ticket): string | undefined
 }
 const deliveryKey = (requestId: string) => `runtime:codex:delivery:${requestId}`
 /** Executes durable assignments on independent Codex sessions through the shared Engine ports. */
@@ -88,7 +92,8 @@ export class CodexExecutor implements Executor {
       this.authorized(ticketId, assignmentId)
       const source = this.host.store.triggers.get(ticket.origin.triggerId)
       const text = JSON.stringify({ ticket_id: ticket.id, title: ticket.title, assignment: ticket.execution?.assignment,
-        trigger: source ? triggerMessage(source, await this.host.sourceLink(source)) : undefined,
+        trigger: source ? triggerMessage(source, await this.host.sourceLink(source), undefined,
+          this.host.repliedTo?.(source, ticket), this.host.replyContext?.(source, ticket)) : undefined,
         batch: batchOf(this.host, ticket).map(batchLine),
         ...(ticket.assignments.length > 1 ? { continuation: 'Inspect existing artifacts and delivery receipts, continue this task, and do not repeat completed side effects.' } : {}) })
       const requestId = `assignment:${ticket.id}:${assignmentId}`
@@ -110,7 +115,9 @@ export class CodexExecutor implements Executor {
       try {
         this.authorized(ticketId, assignment.id); await this.ensure(ticket)
         const trigger = input.kind === 'trigger' ? this.host.store.triggers.get(input.triggerId) : undefined
-        const text = inputMessage(input, trigger ? triggerMessage(trigger, await this.host.sourceLink(trigger)) : undefined)
+        // A queued parent input is not proof that the model has seen it. Keep the bounded reference on every reply.
+        const text = inputMessage(input, trigger ? triggerMessage(trigger, await this.host.sourceLink(trigger),
+          input.kind === 'trigger' ? input.note : undefined, this.host.repliedTo?.(trigger, ticket), this.host.replyContext?.(trigger, ticket)) : undefined)
         if (text === undefined) { this.host.engine.inputsDelivered(ticketId, assignment.id, [id]); continue }
         this.host.store.set(deliveryKey(id), { ticketId, assignmentId: assignment.id, inputId: id })
         await this.host.sessions.deliver(workerSessionId(ticketId), id, text, () => this.authorized(ticketId, assignment.id))

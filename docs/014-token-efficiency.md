@@ -59,6 +59,18 @@ Queries are literal, bounded to 200 characters, with SQL wildcard characters esc
 
 Default pages return eight hits and accept at most twenty. Retrieving a small index and then the needed original can reduce tool-result input compared with paging a whole conversation, but adds a lookup call and does not shorten native retained history. Tool definitions and stable model prefixes are unchanged by this addition; actual cache hits, billed usage and comprehension still require production measurements.
 
+### Preserve immediate reply references
+
+DSH and Codex task inputs now retain the immediate replied-to message: a preview of at most 160 characters and an original-read reference. The current Source supplies that relationship, including for non-Feishu conversations. A message being queued, previously delivered or present in the acceptance batch is not proof that the model remembers its contents; the short reference is retained on follow-ups as well. Full parent text is not injected. Routing notes remain separate from the source request.
+
+Inline references and on-demand trigger/ticket-input reads apply the same current worker scope. A Source relationship does not grant access to another conversation. Ticket follows are reread from storage after asynchronous link lookup, so a revoked follow cannot supply a stale parent preview.
+
+An employee's own sent messages, or older received messages, may not be present in the local trigger store. When the Source declares a reply parent and supports history reads, an unresolved reply includes a `source-parent/<trigger-id>` read resource. Both runtimes expose it through the existing `orchestrator_read`; no static tool description or schema is changed. Dispatch does not fetch this history. On demand, the host searches at most four Source parent pages per tool call and returns only the referenced message, with a continuation resource for a partial search. Missing/deleted/inaccessible content is not evidence that an earlier agreement never existed. Sources without this capability keep their existing behavior.
+
+Source authorization is checked on each fetch, including continuation of cached text. The host also rechecks the worker's current scope before and after waiting for the Source. Readers are scoped to a session and trigger, with issued cursors and bounded state; a changed message/reference or expired snapshot requires restarting rather than concatenating different originals. Returned text is paginated (4000 characters by default, at most 8000), and the source response uses explicit fields instead of forwarding an arbitrary history body. No fetched parent is inserted as a new incoming trigger or dispatched as new work.
+
+The Codex fixture quotes an 11500-character parent using a 160-character preview, keeping the initial task input below 1200 characters; a separate fixture reads an employee's previously sent reply only after the worker requests it. These validate bounded delivery and navigation with a scripted peer, not a real model's comprehension or billing. Exact business references and recent corrections still need to be checked before acting.
+
 ## Codex runtime notice deltas
 
 Previously every native Codex turn appended all saved runtime notices to developer instructions, including notices already marked applied. Unique receipt names made this prefix grow with completed work. New submissions include only unapplied notices as a frozen state-data suffix of that input. The trusted prompt, remote instructions and access checks still refresh normally. Notice names and text reach the model; version hashes stay in the durable journal.

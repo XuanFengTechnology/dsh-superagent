@@ -1,5 +1,7 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { z } from 'zod'
+import type { ResourceHost } from '../src/app/resources.ts'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
@@ -438,6 +440,61 @@ it('reads a trigger once with the message it replies to and the messages around 
   // The page holds the text once, and no pointer to itself.
   expect(page).not.toHaveProperty('preview')
   expect(page).not.toHaveProperty('read')
+})
+
+it('reads a non-Feishu reply parent through its Source and current worker scope, including ticket inputs', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot Work'))
+  const history = vi.fn(async () => ({ messages: [{ id: 'sent-parent', from: 'employee', at: '', text: 'The earlier sent proposal.', participant: 'agent' as const }], body: {} }))
+  h.runtime.sources.register({ kind: 'quoted', title: { en: 'Quoted', zh: '引用' }, description: { en: 'Test', zh: '测试' },
+    schema: z.object({}), fields: [], health: [], repliesTo: item => typeof item.meta.parent === 'string' ? item.meta.parent : undefined,
+    threadContext: { messageId: item => item.id, read: history } })
+  const thread = { source: 'quoted', id: 'dm' }, threadKey = 'quoted:dm'
+  h.runtime.store.threads.save({ key: threadKey, ref: thread, createdAt: '', subscriptions: [ticket.id], correlated: [], pending: [], meta: {} })
+  const parent = { ...feishu('2', 'Original agreement. '.repeat(1000)), id: 'quoted-parent', source: 'quoted', threads: [thread] }
+  const child = { ...parent, id: 'quoted-child', text: 'Please revise this.', meta: { parent: parent.id } }
+  h.runtime.store.triggers.save(parent); h.runtime.store.triggers.save(child)
+  const worker = (resource: string) => h.runTool(sessionId, 'orchestrator_read', { resource })
+  expect(await worker(`trigger/${child.id}`)).toMatchObject({ replied_to: { trigger_id: parent.id, read: `trigger/${parent.id}`, chars: parent.text.length } })
+  const current = h.runtime.store.tickets.get(ticket.id)!
+  h.runtime.store.tickets.save({ ...current, inputs: [...current.inputs, { id: 'quoted-input', kind: 'trigger', triggerId: child.id, at: child.at }] })
+  const input = await worker(`ticket/${ticket.id}/input/quoted-input`) as { text: string }
+  expect(JSON.parse(input.text).replies_to).toEqual({ trigger_id: parent.id, preview: parent.text.slice(0, 160), read: `trigger/${parent.id}` })
+  // A Source mapping is a relationship, not permission to read an unrelated conversation.
+  h.runtime.store.triggers.save({ ...parent, threads: [{ source: 'quoted', id: 'private' }] })
+  expect(await worker(`trigger/${child.id}`)).not.toHaveProperty('replied_to')
+  const deniedInput = await worker(`ticket/${ticket.id}/input/quoted-input`) as { text: string }
+  expect(JSON.parse(deniedInput.text)).not.toHaveProperty('replies_to')
+  // Sent replies can be absent from the trigger store; a DSH worker still discovers the lazy Source read.
+  h.runtime.store.triggers.save({ ...child, meta: { parent: 'sent-parent' } })
+  expect(await worker(`trigger/${child.id}`)).toMatchObject({ replied_to: { status: 'not_stored', read: `source-parent/${child.id}` } })
+  expect(history).not.toHaveBeenCalled()
+  const parentPage = await worker(`source-parent/${child.id}`) as { text: string }
+  expect(JSON.parse(parentPage.text)).toMatchObject({ status: 'found', messages: [{ id: 'sent-parent', text: 'The earlier sent proposal.' }] })
+  expect(history).toHaveBeenCalledTimes(1)
+  expect(h.runtime.store.triggers.get('sent-parent')).toBeUndefined()
+})
+
+it('rechecks parent and neighbour scope after an asynchronous source-link lookup', async () => {
+  const { ticket, sessionId, trigger: origin } = await h.acceptedTicket(feishu('1', '@bot Work'))
+  const parent = feishu('2', 'Private parent detail', { root_id: 'om_foreign' })
+  const child = feishu('3', 'Please revise this.', { root_id: 'om_1', parent_id: 'om_2' })
+  h.runtime.store.triggers.save(parent); h.runtime.store.triggers.save(child)
+  const foreign = `feishu:${CHAT}:om_foreign`
+  h.runtime.store.tickets.save({ ...h.runtime.store.tickets.get(ticket.id)!, follows: [{ thread: foreign, own: false }] })
+  const resources = (h.runtime as unknown as { toolHost: { resources: ResourceHost } }).toolHost.resources
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const link = vi.spyOn(resources, 'sourceLink').mockImplementation(async () => { await held; return {} })
+  try {
+    const pending = h.runTool(sessionId, 'orchestrator_read', { resource: `trigger/${child.id}` })
+    await vi.waitFor(() => expect(link).toHaveBeenCalled())
+    h.runtime.store.tickets.save({ ...h.runtime.store.tickets.get(ticket.id)!, follows: [] })
+    release()
+    const result = await pending
+    expect(result).not.toHaveProperty('replied_to')
+    expect(JSON.stringify(result)).not.toContain(parent.text)
+    expect(result).toMatchObject({ around: { before: { trigger_id: origin.id } } })
+  } finally { release(); link.mockRestore() }
 })
 
 const relaysOf = (kind: string) => h.relays(h.runtime.masterId).filter(item => item.kind === kind)

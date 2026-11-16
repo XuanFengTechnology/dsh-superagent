@@ -17,7 +17,8 @@ import { SourceRegistry } from '../sources/registry.ts'
 import type { SourceHost, SourceContext, RuntimeSourceTools } from '../sources/host.ts'
 import { sourceContextOf } from '../app/source-context.ts'
 import { TextCache } from '../app/cache.ts'
-import { candidateCard, sourceLink, type LinkHost } from '../app/links.ts'
+import { candidateCard, repliedTo, replyContext, sourceLink, type LinkHost } from '../app/links.ts'
+import { SourceParentReads } from '../app/source-parent.ts'
 import { eventNotice, followupNotice } from '../app/notices.ts'
 import { mainTools, type MainToolsHost } from '../app/tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from '../app/tools/executor.ts'
@@ -173,7 +174,9 @@ export class CodexHost implements SourceHost {
       const link = (trigger: Trigger) => sourceLink(links, trigger)
       this.codexExecutor = new CodexExecutor({ store: this.store, get engine() { return host.engine }, effects: this.effects, sessions: this.backend,
         stateDir: options.stateDir, lifetime: this.lifetime, paused: () => this.paused(), closing: () => this.closing,
-        relay: (id, text) => this.sessions.relay(id, text), sourceLink: link })
+        relay: (id, text) => this.sessions.relay(id, text), sourceLink: link,
+        repliedTo: (trigger, ticket) => repliedTo(links, trigger, ticket),
+        replyContext: (trigger, ticket) => replyContext(links, trigger, ticket) })
       this.executor.register({ kind: 'codex', executor: this.codexExecutor, available: () => this.connected && !this.closing })
       this.assessor = new MasterAssessor({ get engine() { return host.engine }, commands: this.commands, deployment: this.deployment,
         effects: this.effects, settings: () => this.store.settings(), paused: () => this.paused(), threadContext: trigger => this.sources.threadContext(trigger),
@@ -196,9 +199,13 @@ export class CodexHost implements SourceHost {
         }, setup: { configured: () => true, checkAccounts: async (_block, settings) => this.validateStandalone(settings),
           validateSettings: settings => this.validateStandalone(settings), blockCommands: async blocked => { if (blocked.length) throw new Error('Standalone mode does not install command shims') },
           restart: () => { throw new Error('Restart through the operator supervisor after preserving in-flight state') } } })
-      const resources: ResourceHost = { store: this.store, pages: new TextCache(4000000), prompts: this.prompts, commands: this.commands,
+      const pages = new TextCache(4000000)
+      const resources: ResourceHost = { store: this.store, pages, prompts: this.prompts, commands: this.commands,
         masterId: this.masterId, promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
-        feishuPageSize: () => 20, sourceLink: link, runtimeResources: {
+        feishuPageSize: () => 20, sourceLink: link,
+        repliedTo: (trigger, ticket) => repliedTo(links, trigger, ticket),
+        replyContext: (trigger, ticket) => replyContext(links, trigger, ticket),
+        sourceParent: new SourceParentReads({ store: this.store, sources: this.sources, commands: this.commands, pages }), runtimeResources: {
           transcript: async id => (await this.backend.turns(id)).flatMap(turn => (turn.items ?? []).flatMap(item => {
             if (item.type === 'agentMessage') return [{ type: 'assistant/message', message: { role: 'assistant', content: [{ type: 'text', text: item.text ?? '' }] } }]
             if (item.type === 'userMessage') return [{ type: 'user/message', message: { role: 'user', content: item.content ?? [] } }]

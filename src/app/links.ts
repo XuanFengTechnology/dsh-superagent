@@ -1,5 +1,5 @@
 /** Source message link resolution and candidate card assembly for the main Session. */
-import type { Candidate, Ticket, Trigger } from '../core/index.ts'
+import { reached, threadKey, type Candidate, type Ticket, type Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { readFeishuLink } from '../sources/feishu-read.ts'
 import { feishuRef, feishuSettings } from '../sources/feishu.ts'
@@ -39,10 +39,26 @@ export async function sourceLink(host: LinkHost, trigger: Trigger, signal?: Abor
   return { source_url: url }
 }
 
-export function repliedTo({ store, sources }: { store: Pick<Store, 'triggers'>; sources: Pick<SourceRegistry, 'repliesTo'> },
-  trigger: Trigger): Trigger | undefined {
+/** The same stored-message scope used by worker resource reads and inline reply references. */
+export const readableTrigger = (store: Pick<Store, 'threads'>, ticket: Ticket, trigger: Trigger): boolean =>
+  reached(ticket, trigger, key => store.threads.get(key)) || ticket.origin.triggerIds.includes(trigger.id)
+    || trigger.threads.some(ref => ticket.follows?.some(follow => follow.thread === threadKey(ref)))
+
+export function repliedTo({ store, sources }: { store: Pick<Store, 'triggers' | 'threads' | 'tickets'>; sources: Pick<SourceRegistry, 'repliesTo'> },
+  trigger: Trigger, ticket?: Ticket): Trigger | undefined {
   const parent = sources.repliesTo(trigger)
-  return parent === undefined ? undefined : store.triggers.get(parent)
+  const found = parent === undefined || parent === trigger.id ? undefined : store.triggers.get(parent)
+  const current = ticket && store.tickets.get(ticket.id)
+  return found && (!ticket || current && readableTrigger(store, current, found)) ? found : undefined
+}
+/** A missing locally stored parent may still be read from the Source, including the employee's own earlier reply. */
+export function replyContext({ store, sources }: { store: Pick<Store, 'triggers' | 'threads' | 'tickets'>;
+  sources: Pick<SourceRegistry, 'repliesTo' | 'threadContext'> }, trigger: Trigger, ticket?: Ticket): string | undefined {
+  const parent = sources.repliesTo(trigger)
+  if (parent === undefined || parent === trigger.id || store.triggers.get(parent)) return undefined
+  const current = ticket && store.tickets.get(ticket.id)
+  if (ticket && (!current || !readableTrigger(store, current, trigger))) return undefined
+  return sources.threadContext(trigger) ? `source-parent/${encodeURIComponent(trigger.id)}` : undefined
 }
 /** Finds tickets subscribed to threads referenced in `trigger.text` (such as `#12` or URLs) that are not already in `known`. */
 function referencedTickets(host: LinkHost, trigger: Trigger, known: readonly Ticket[]): Ticket[] {
@@ -62,7 +78,7 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
     .map(item => ({ trigger_id: trigger.id, ticket_id: item.ticketId, reason: item.reason })))
   // Format the primary trigger like a worker input (including the message it replies to) and summarize earlier batch triggers as cards.
   const others = candidate.triggers.filter(trigger => trigger.id !== primary.id)
-  return { ...triggerMessage(primary, await sourceLink(host, primary), undefined, repliedTo(host, primary)), strength: candidate.strength,
+  return { ...triggerMessage(primary, await sourceLink(host, primary), undefined, repliedTo(host, primary), replyContext(host, primary)), strength: candidate.strength,
     mode: settings.eval.mode, ...others.length ? { batch: others.map(trigger => triggerCard(trigger)) } : {},
     ...handedBack.length ? { handed_back: handedBack } : {}, ...relatedTickets(candidate.tickets),
     ...(delivered.length ? { delivered_to: delivered } : {}), ...(referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {}),

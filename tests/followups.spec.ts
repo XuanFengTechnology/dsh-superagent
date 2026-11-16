@@ -21,7 +21,7 @@ it('delivers a follow-up to the worker and tells the main Session with a card, w
   expect(h.relays(sessionId)).toEqual([expect.objectContaining({ trigger_id: message.id, text: '顺便把标题也改了' })])
   expect(notices(h)).toEqual([{ kind: 'follow_up', trigger_id: message.id, from: 'ou_alice', thread: THREAD, at: message.at,
     text: '顺便把标题也改了',
-    replies_to: { trigger_id: ticket.origin.triggerId, preview: '@bot 修一下回归' },
+    replies_to: { trigger_id: ticket.origin.triggerId, preview: '@bot 修一下回归', read: `trigger/${ticket.origin.triggerId}` },
     delivered_to: [{ ticket_id: ticket.id, title: ticket.title, state: 'working' }],
       note: expect.stringContaining('worker has it and decides') }])
   // No candidate, no Eval, no Decision: nothing waits on the main Session, and the Thread's queue stays free.
