@@ -2,5 +2,5 @@
   "repository": "deepseek-ai/dsh-superagent-prototype",
   "branch": "main",
   "commit": "8c32a9dc5d72c033816c6a8110b37f40cf94fba4",
-  "dsh": "0.2.3-alpha.3"
+  "dsh": "0.2.2-rc.5"
 }
