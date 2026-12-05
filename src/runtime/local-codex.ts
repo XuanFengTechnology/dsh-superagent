@@ -29,12 +29,13 @@ export function discoverCodex(preferred?: string): string {
   for (const file of candidates) if (file && isAbsolute(file) && existsSync(file) && statSync(file).isFile()) return file
   throw new Error('Local Codex executable was not found; install/sign in through the host application before connecting it')
 }
-export async function connectLocalCodex(cwd: string, saved?: Partial<LocalCodexConfig>, signal?: AbortSignal): Promise<{ config: LocalCodexConfig; rpc: CodexConnection }> {
+export async function connectLocalCodex(cwd: string, saved?: Partial<LocalCodexConfig>, signal?: AbortSignal, observe?: (rpc: CodexConnection) => void): Promise<{ config: LocalCodexConfig; rpc: CodexConnection }> {
   const executable = discoverCodex(saved?.executable)
   const version = (await promisify(execFile)(executable, ['--version'], { windowsHide: true, timeout: 10000, signal })).stdout.trim()
   requireCodexVersion(version)
   const rpc = new CodexRpc({ executable, cwd })
   try {
+    observe?.(rpc)
     await rpc.start(); signal?.throwIfAborted()
     const catalog: { id: string; model: string; isDefault?: boolean }[] = []
     let cursor: string | undefined

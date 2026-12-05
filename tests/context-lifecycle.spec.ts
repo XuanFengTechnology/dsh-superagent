@@ -174,7 +174,7 @@ describe('main context lifecycle using the native Session surface', () => {
     sessions.install()
     const messages = [createUserMessage({ content: [{ type: 'text', text: 'new request' }], source: { kind: 'user' } })]
     const enter = (decision: PreStepDecision) => agentEvents(f.ctx, f.agent).waterfall('agent/pre-step',
-      { turn: 21, step: 1, signal: signal(), messages }, async () => decision)
+      { turn: 21, step: 1, signal: signal(), messages, modelSelection: { provider: 'fixture', model: 'router' } }, async () => decision)
     expect(await enter({ kind: 'reject' })).toEqual({ kind: 'reject' })
     expect(f.session.surface.replaceGeneration).toBe(0)
     const result = await enter({ kind: 'enter', messages })

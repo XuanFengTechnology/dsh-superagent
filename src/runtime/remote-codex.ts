@@ -79,10 +79,10 @@ export class SshWorkspaces implements RemoteWorkspaces {
     }
   }
 }
-export async function connectCodex(cwd: string, saved?: BackendCodexConfig, signal?: AbortSignal): Promise<{
+export async function connectCodex(cwd: string, saved?: BackendCodexConfig, signal?: AbortSignal, observe?: (rpc: CodexConnection) => void): Promise<{
   config: BackendCodexConfig; rpc: CodexConnection; remote?: RemoteWorkspaces
 }> {
-  if (!saved || !('transport' in saved) || saved.transport !== 'ssh') return connectLocalCodex(cwd, saved, signal)
+  if (!saved || !('transport' in saved) || saved.transport !== 'ssh') return connectLocalCodex(cwd, saved, signal, observe)
   const config = RemoteCodexConfig.parse(saved)
   requireCodexVersion(config.version)
   const rpc = new CodexRpc({ executable: config.executable, cwd, args: [
@@ -93,6 +93,7 @@ export async function connectCodex(cwd: string, saved?: BackendCodexConfig, sign
     config.host, 'superagent-codex',
   ] })
   try {
+    observe?.(rpc)
     await rpc.start(); signal?.throwIfAborted()
     const hello = await rpc.request<{ endpointId: string; version: string; protocol: number }>('superagent/info', {})
     if (hello.endpointId !== config.endpointId || hello.version !== config.version || hello.protocol !== 1) throw new Error('Remote backend identity or protocol changed')

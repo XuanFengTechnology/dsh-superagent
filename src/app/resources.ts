@@ -144,7 +144,9 @@ async function transcript(host: ResourceHost, ticketId: string) {
   const native = await host.runtimeResources?.transcript(workerSessionId(ticketId))
   if (native) return native
   if (!host.context) throw new Error('Session history is unavailable')
-  return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events.map(transcriptEntry)
+  await host.context.sessionPersistence.flush()
+  await using handle = await host.context.sessionPersistence.open(workerSessionId(ticketId) as SessionId, 'read')
+  return (await handle.read()).events.map(transcriptEntry)
 }
 export interface TranscriptEntry { type: string; message: { role: string; content: { type: string; text?: string }[] } }
 async function models(host: ResourceHost) {
